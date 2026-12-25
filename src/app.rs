@@ -197,6 +197,13 @@ enum DataTourismeState {
     Error(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMenu {
+    Radius,
+    Export,
+    Opening,
+}
+
 pub struct CampingApp {
     config: Config,
     track: Option<Arc<GpxTrack>>,
@@ -207,12 +214,10 @@ pub struct CampingApp {
     star_filter: StarFilter,
     opening_filter: OpeningFilter,
     include_unknown_dates: bool,
-    opening_menu_open: bool,
     date_input: Entity<SearchInputState>,
     search_open: bool,
     search_input: Entity<SearchInputState>,
-    radius_menu_open: bool,
-    export_menu_open: bool,
+    open_menu: Option<OpenMenu>,
     query: QueryTracker,
     query_task: Option<Task<()>>,
     datatourisme_campsites: Arc<Vec<Campsite>>,
@@ -303,12 +308,10 @@ impl CampingApp {
             star_filter: StarFilter::default(),
             opening_filter: OpeningFilter::Any,
             include_unknown_dates: true,
-            opening_menu_open: false,
             date_input,
             search_open: false,
             search_input,
-            radius_menu_open: false,
-            export_menu_open: false,
+            open_menu: None,
             query: QueryTracker::new(has_initial_dt),
             query_task: None,
             datatourisme_campsites: dt_campsites,
@@ -764,12 +767,22 @@ impl CampingApp {
         c.matches_search(terms)
     }
 
+    fn search_terms(&self, cx: &App) -> Vec<String> {
+        self.search_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn date_status_counts(&self, cx: &App) -> (usize, usize) {
         if !self.opening_filter.is_active() {
             return (0, 0);
         }
-        let query = self.search_input.read(cx).text().trim().to_lowercase();
-        let terms: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
+        let terms = self.search_terms(cx);
         let mut closed = 0;
         let mut unknown = 0;
         for m in &self.all_matches {
@@ -786,8 +799,7 @@ impl CampingApp {
     }
 
     fn visible_matches(&self, cx: &App) -> Vec<MatchedCampsite> {
-        let query = self.search_input.read(cx).text().trim().to_lowercase();
-        let terms: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
+        let terms = self.search_terms(cx);
         self.all_matches
             .iter()
             .filter(|m| self.matches_non_date_filters(&m.campsite, &terms))
@@ -1011,11 +1023,19 @@ impl CampingApp {
         .detach();
     }
 
+    fn set_menu_open(&mut self, menu: OpenMenu, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.open_menu = Some(menu);
+        } else if self.open_menu == Some(menu) {
+            self.open_menu = None;
+        }
+        cx.notify();
+    }
+
     fn toggle_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts_open = !self.shortcuts_open;
         if self.shortcuts_open {
-            self.radius_menu_open = false;
-            self.export_menu_open = false;
+            self.open_menu = None;
             self.dialog_focus.focus(window, cx);
         } else {
             self.focus_handle.focus(window, cx);
@@ -1087,13 +1107,9 @@ impl CampingApp {
             }),
         )
         .anchor(Anchor::TopLeft)
-        .open(self.radius_menu_open)
+        .open(self.open_menu == Some(OpenMenu::Radius))
         .on_open_change(cx.listener(|this, open, _, cx| {
-            this.radius_menu_open = *open;
-            if *open {
-                this.export_menu_open = false;
-            }
-            cx.notify();
+            this.set_menu_open(OpenMenu::Radius, *open, cx);
         }));
 
         let search_btn = with_tooltip(
@@ -1157,13 +1173,9 @@ impl CampingApp {
             }),
         )
         .anchor(Anchor::TopRight)
-        .open(self.export_menu_open)
+        .open(self.open_menu == Some(OpenMenu::Export))
         .on_open_change(cx.listener(|this, open, _, cx| {
-            this.export_menu_open = *open;
-            if *open {
-                this.radius_menu_open = false;
-            }
-            cx.notify();
+            this.set_menu_open(OpenMenu::Export, *open, cx);
         }));
 
         let buttons_pad = self.title_bar.buttons_width(window);
@@ -1223,21 +1235,13 @@ impl CampingApp {
             (5, "5★", "5-star campsites"),
         ]
         .map(|(star, label, tip)| {
-            let active = self.star_filter.contains(star);
             with_tooltip(
-                button(
+                filter_pill(
                     ("star-pill", u64::from(star)),
                     label,
-                    if active {
-                        ButtonVariant::Accent
-                    } else {
-                        ButtonVariant::Outline
-                    },
+                    self.star_filter.contains(star),
                     cx,
                 )
-                .h(rems(1.65))
-                .px(rems(0.45))
-                .text_size(rems(0.6875))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_star(star, cx))),
                 tip,
             )
@@ -1258,19 +1262,13 @@ impl CampingApp {
 
         let opening_menu = menu(
             "opening-menu",
-            button(
+            filter_pill(
                 "opening-trigger",
                 format!("Open: {}", self.opening_filter.label()),
-                if self.opening_filter.is_active() {
-                    ButtonVariant::Accent
-                } else {
-                    ButtonVariant::Outline
-                },
+                self.opening_filter.is_active(),
                 cx,
             )
-            .h(rems(1.65))
             .px(rems(0.5))
-            .text_size(rems(0.6875))
             .child(icon(IconName::ChevronDown).size(rems(0.8))),
             opening_items,
             cx.listener(|this, &idx, _, cx| {
@@ -1287,14 +1285,9 @@ impl CampingApp {
             }),
         )
         .anchor(Anchor::TopLeft)
-        .open(self.opening_menu_open)
+        .open(self.open_menu == Some(OpenMenu::Opening))
         .on_open_change(cx.listener(|this, open, _, cx| {
-            this.opening_menu_open = *open;
-            if *open {
-                this.radius_menu_open = false;
-                this.export_menu_open = false;
-            }
-            cx.notify();
+            this.set_menu_open(OpenMenu::Opening, *open, cx);
         }));
 
         let custom_date = div().w(rems(6.75)).child(
@@ -1325,70 +1318,36 @@ impl CampingApp {
             )
         };
         let date_mode_toggle = with_tooltip(
-            button(
-                "opening-date-mode",
-                mode_label,
-                if date_active {
-                    ButtonVariant::Accent
-                } else {
-                    ButtonVariant::Outline
-                },
-                cx,
-            )
-            .h(rems(1.65))
-            .px(rems(0.45))
-            .text_size(rems(0.6875))
-            .when(!date_active, |b| b.opacity(0.75))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.include_unknown_dates = !this.include_unknown_dates;
-                this.sync_map_matches(cx);
-                cx.notify();
-            })),
+            filter_pill("opening-date-mode", mode_label, date_active, cx)
+                .when(!date_active, |b| b.opacity(0.75))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.include_unknown_dates = !this.include_unknown_dates;
+                    this.sync_map_matches(cx);
+                    cx.notify();
+                })),
             mode_tip,
         );
 
         let phone_pill = with_tooltip(
-            button(
-                "filter-phone",
-                "Phone",
-                if self.only_with_phone {
-                    ButtonVariant::Accent
-                } else {
-                    ButtonVariant::Outline
-                },
-                cx,
-            )
-            .h(rems(1.65))
-            .px(rems(0.5))
-            .text_size(rems(0.6875))
-            .child(icon(IconName::Phone).size(rems(0.75)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.only_with_phone = !this.only_with_phone;
-                this.sync_map_matches(cx);
-                cx.notify();
-            })),
+            filter_pill("filter-phone", "Phone", self.only_with_phone, cx)
+                .px(rems(0.5))
+                .child(icon(IconName::Phone).size(rems(0.75)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.only_with_phone = !this.only_with_phone;
+                    this.sync_map_matches(cx);
+                    cx.notify();
+                })),
             "Only campsites with a phone number",
         );
 
         let municipal_pill = with_tooltip(
-            button(
-                "filter-municipal",
-                "Municipal",
-                if self.only_municipal {
-                    ButtonVariant::Accent
-                } else {
-                    ButtonVariant::Outline
-                },
-                cx,
-            )
-            .h(rems(1.65))
-            .px(rems(0.5))
-            .text_size(rems(0.6875))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.only_municipal = !this.only_municipal;
-                this.sync_map_matches(cx);
-                cx.notify();
-            })),
+            filter_pill("filter-municipal", "Municipal", self.only_municipal, cx)
+                .px(rems(0.5))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.only_municipal = !this.only_municipal;
+                    this.sync_map_matches(cx);
+                    cx.notify();
+                })),
             "Only municipal campsites",
         );
 
@@ -2238,6 +2197,18 @@ impl Render for CampingApp {
     }
 }
 
+fn filter_pill(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    cx: &App,
+) -> ui::Button {
+    button(id, label, ButtonVariant::toggle(active), cx)
+        .h(rems(1.65))
+        .px(rems(0.45))
+        .text_size(rems(0.6875))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2270,64 +2241,25 @@ mod tests {
 
         let candidates = vec![
             Campsite {
-                id: "1".into(),
-                name: "Camping des Cèdres".into(),
-                lat: 47.51,
-                lon: 1.25,
                 phone: Some("+33 2 54 20 46 96".into()),
-                email: None,
                 website: Some("https://cedres.fr".into()),
-                address: None,
                 postcode: Some("41150".into()),
                 city: Some("Chaumont".into()),
                 stars: Some(3),
-                municipal: false,
-                tents: Some(true),
-                campervan_only: false,
                 opening_hours: Some("15 Apr – 15 Oct".into()),
                 opening_periods: vec![OpeningPeriod::new(4, 15, 10, 15).unwrap()],
                 source: DataSource::Merged,
-                osm_url: None,
+                ..Campsite::fixture("1", "Camping des Cèdres", 47.51, 1.25)
             },
             Campsite {
-                id: "2".into(),
-                name: "Camping Sans Téléphone".into(),
-                lat: 47.51,
-                lon: 1.35,
-                phone: None,
-                email: None,
-                website: None,
-                address: None,
-                postcode: None,
                 city: Some("Blois".into()),
-                stars: None,
                 municipal: true,
-                tents: Some(true),
-                campervan_only: false,
-                opening_hours: None,
-                opening_periods: Vec::new(),
-                source: DataSource::Osm,
-                osm_url: None,
+                ..Campsite::fixture("2", "Camping Sans Téléphone", 47.51, 1.35)
             },
             Campsite {
-                id: "3".into(),
-                name: "Camping Naturiste Interdit".into(),
-                lat: 47.51,
-                lon: 1.30,
                 phone: Some("+33 2 00 00 00 00".into()),
-                email: None,
-                website: None,
-                address: None,
-                postcode: None,
-                city: None,
-                stars: None,
-                municipal: false,
                 tents: None,
-                campervan_only: false,
-                opening_hours: None,
-                opening_periods: Vec::new(),
-                source: DataSource::Osm,
-                osm_url: None,
+                ..Campsite::fixture("3", "Camping Naturiste Interdit", 47.51, 1.30)
             },
         ];
 
@@ -2421,10 +2353,6 @@ mod tests {
         let track = parse_gpx(gpx, "loire").unwrap();
         let candidates = vec![
             Campsite {
-                id: "1".into(),
-                name: "Val de Blois".into(),
-                lat: 47.5940,
-                lon: 1.3510,
                 phone: Some("+33 2 54 79 93 57".into()),
                 email: Some("contact@valdeblois.fr".into()),
                 website: Some("https://valdeblois.fr".into()),
@@ -2432,93 +2360,45 @@ mod tests {
                 postcode: Some("41350".into()),
                 city: Some("Vineuil".into()),
                 stars: Some(3),
-                municipal: false,
-                tents: Some(true),
-                campervan_only: false,
                 opening_hours: Some("01 Apr – 30 Sep".into()),
                 opening_periods: vec![OpeningPeriod::new(4, 1, 9, 30).unwrap()],
                 source: DataSource::Merged,
-                osm_url: None,
+                ..Campsite::fixture("1", "Val de Blois", 47.5940, 1.3510)
             },
             Campsite {
-                id: "2".into(),
-                name: "Camping des Cèdres".into(),
-                lat: 47.5080,
-                lon: 1.2481,
                 phone: Some("+33 2 54 20 46 96".into()),
-                email: None,
                 website: Some("https://cedres.fr".into()),
                 address: Some("10 Rue du Bac".into()),
                 postcode: Some("41150".into()),
                 city: Some("Chaumont-sur-Loire".into()),
                 stars: Some(2),
                 municipal: true,
-                tents: Some(true),
-                campervan_only: false,
                 opening_hours: Some("15 Apr – 15 Oct".into()),
                 opening_periods: vec![OpeningPeriod::new(4, 15, 10, 15).unwrap()],
                 source: DataSource::Merged,
-                osm_url: None,
+                ..Campsite::fixture("2", "Camping des Cèdres", 47.5080, 1.2481)
             },
             Campsite {
-                id: "3".into(),
-                name: "Camp".into(),
-                lat: 47.4607,
-                lon: 1.1409,
-                phone: None,
-                email: None,
-                website: None,
-                address: None,
-                postcode: None,
-                city: None,
-                stars: None,
                 municipal: true,
-                tents: Some(true),
-                campervan_only: false,
-                opening_hours: None,
-                opening_periods: Vec::new(),
-                source: DataSource::Osm,
-                osm_url: None,
+                ..Campsite::fixture("3", "Camp", 47.4607, 1.1409)
             },
             Campsite {
-                id: "4".into(),
-                name: "Camping de l'Île d'Or d'Amboise".into(),
-                lat: 47.4180,
-                lon: 0.9901,
                 phone: Some("+33 2 47 57 23 37".into()),
-                email: None,
                 website: Some("https://camping-amboise.com".into()),
-                address: None,
                 postcode: Some("37400".into()),
                 city: Some("Amboise".into()),
                 stars: Some(4),
-                municipal: false,
-                tents: Some(true),
-                campervan_only: false,
                 opening_hours: Some("01 Apr – 02 Nov".into()),
                 opening_periods: vec![OpeningPeriod::new(4, 1, 11, 2).unwrap()],
                 source: DataSource::DataTourisme,
-                osm_url: None,
+                ..Campsite::fixture("4", "Camping de l'Île d'Or d'Amboise", 47.4180, 0.9901)
             },
             Campsite {
-                id: "5".into(),
-                name: "Camping du Bec de Cisse".into(),
-                lat: 47.4084,
-                lon: 0.7973,
                 phone: Some("+33 2 47 52 68 81".into()),
-                email: None,
-                website: None,
-                address: None,
                 postcode: Some("37210".into()),
                 city: Some("Vouvray".into()),
                 stars: Some(2),
-                municipal: false,
-                tents: Some(true),
-                campervan_only: false,
-                opening_hours: None,
-                opening_periods: Vec::new(),
-                source: DataSource::Osm,
-                osm_url: None,
+                ..Campsite::fixture("5", "Camping du Bec de Cisse", 47.4084, 0.7973)
             },
         ];
 
@@ -2595,7 +2475,7 @@ mod tests {
 
         window
             .update(&mut cx, |app, _, cx| {
-                app.export_menu_open = true;
+                app.open_menu = Some(OpenMenu::Export);
                 cx.notify();
             })
             .unwrap();

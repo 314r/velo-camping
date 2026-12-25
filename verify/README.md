@@ -59,7 +59,7 @@ Replay a counterexample directly against `QueryTracker` in `src/query.rs` (one c
 | `src/query.rs` | `fail_dt_sync` | FailDtSync | `455373ea6efa` |
 | `src/query.rs` | `current_displayed_matches` | DisplayedMatchesCurrentParams and IdleDisplaysLatestDt | `2048df5c317d` |
 | `src/query.rs` | `displayed_params` | Left out: test-only getter for DisplayedMatchesCurrentParams | `f40f13e0d0a5` |
-| `src/app.rs` | `new` | Init: initializes QueryTracker from initial cache | `2d5c479bbb42` |
+| `src/app.rs` | `new` | Init: initializes QueryTracker from initial cache | `fafa5c294028` |
 | `src/app.rs` | `is_datatourisme_syncing` | dt_syncing | `0a196546141d` |
 | `src/app.rs` | `start_datatourisme_sync` | StartDtSync, FinishDtSync, FailDtSync | `5ebf756e07d8` |
 | `src/app.rs` | `open_gpx_path` | OpenGpx | `b776bd3a7596` |
@@ -69,7 +69,7 @@ Replay a counterexample directly against `QueryTracker` in `src/query.rs` (one c
 | `src/app.rs` | `set_radius` | ChangeRadius | `fcabafd7c09a` |
 | `src/app.rs` | `set_exclude_campervan_only` | ToggleCampervan | `d4b7d03e11d4` |
 | `src/app.rs` | `load_track_for_test` | Left out: synchronous test helper | `a84a03de9f18` |
-| `src/app.rs` | `top_bar` | Left out: reads is_loading for Refresh button disabled state | `1067bd8d3337` |
+| `src/app.rs` | `top_bar` | Left out: reads is_loading for Refresh button disabled state | `975c1ee94185` |
 | `src/app.rs` | `left_pane` | Left out: reads is_loading and current_displayed_matches for empty message | `aae20e9c6277` |
 | `src/app.rs` | `footer` | Left out: reads is_loading for status text | `569c26180088` |
 | `src/app.rs` | `render` | Left out: binds RefreshData action to run_corridor_query(true) | `7958a33b704a` |

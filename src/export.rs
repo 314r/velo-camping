@@ -290,10 +290,6 @@ mod tests {
         let track = parse_gpx(gpx, "loire").unwrap();
         let matches = vec![MatchedCampsite {
             campsite: Campsite {
-                id: "osm:way:1".into(),
-                name: "Camping \"Les Cèdres\", Loire".into(),
-                lat: 47.5179,
-                lon: 1.2481,
                 phone: Some("+33 2 54 20 46 96".into()),
                 email: Some("hello@cedres.fr".into()),
                 website: Some("https://cedres.fr?a=1&b=2".into()),
@@ -302,12 +298,15 @@ mod tests {
                 city: Some("Chaumont-sur-Loire".into()),
                 stars: Some(3),
                 municipal: true,
-                tents: Some(true),
-                campervan_only: false,
                 opening_hours: Some("Apr-Oct".into()),
-                opening_periods: Vec::new(),
                 source: DataSource::Merged,
                 osm_url: Some("https://www.openstreetmap.org/way/1".into()),
+                ..Campsite::fixture(
+                    "osm:way:1",
+                    "Camping \"Les Cèdres\", Loire",
+                    47.5179,
+                    1.2481,
+                )
             },
             route_km: 4.2,
             detour_km: 1.15,

@@ -1,6 +1,6 @@
 use crate::{
     campsite::{
-        Campsite, DataSource, GeoPoint, OpeningPeriod, deduplicate_and_merge,
+        Campsite, DataSource, GeoPoint, MonthDay, OpeningPeriod, deduplicate_and_merge,
         format_opening_periods, is_campervan_only_name, is_excluded_by_text, normalize_phone,
         normalize_website,
     },
@@ -267,19 +267,18 @@ fn contains_camping_hint(bytes: &[u8]) -> bool {
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    if needle.is_empty() {
         return None;
     }
-    let first = needle[0];
-    let last = haystack.len() - needle.len();
-    let mut i = 0;
-    while i <= last {
-        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-        i += 1;
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn jsonld_nodes(val: &Value) -> &[Value] {
+    match val {
+        Value::Array(arr) => arr.as_slice(),
+        Value::Object(_) => std::slice::from_ref(val),
+        _ => &[],
     }
-    None
 }
 
 fn parse_datatourisme_object(obj: &Value) -> Option<Campsite> {
@@ -437,47 +436,27 @@ struct ParsedLocation {
 }
 
 fn extract_location(val: &Value) -> Option<ParsedLocation> {
-    let loc = match val {
-        Value::Array(arr) => arr.first()?,
-        Value::Object(_) => val,
-        _ => return None,
-    };
-
-    let geo = match loc.get("schema:geo")? {
-        Value::Array(arr) => arr.first()?,
-        other => other,
-    };
+    let loc = jsonld_nodes(val).first()?;
+    let geo = jsonld_nodes(loc.get("schema:geo")?).first()?;
     let coords = GeoPoint::new(
         parse_jsonld_f64(geo.get("schema:latitude")?)?,
         parse_jsonld_f64(geo.get("schema:longitude")?)?,
     )?;
-    let (lat, lon) = (coords.lat, coords.lon);
 
-    let addr = loc.get("schema:address").and_then(|a| match a {
-        Value::Array(arr) => arr.first(),
-        Value::Object(_) => Some(a),
-        _ => None,
-    });
-
+    let addr = loc
+        .get("schema:address")
+        .and_then(|a| jsonld_nodes(a).first());
     let street = addr
         .and_then(|a| a.get("schema:streetAddress"))
-        .and_then(|s| {
-            let mut parts = Vec::new();
-            collect_strings(s, &mut parts);
-            (!parts.is_empty()).then(|| parts.join(", "))
-        });
-    let postcode = addr.and_then(|a| a.get("schema:postalCode")).and_then(|v| {
-        let mut parts = Vec::new();
-        collect_strings(v, &mut parts);
-        parts.into_iter().next()
-    });
+        .map(collect_strings_vec)
+        .filter(|parts| !parts.is_empty())
+        .map(|parts| parts.join(", "));
+    let postcode = addr
+        .and_then(|a| a.get("schema:postalCode"))
+        .and_then(first_string);
     let city = addr
         .and_then(|a| a.get("schema:addressLocality"))
-        .and_then(|v| {
-            let mut parts = Vec::new();
-            collect_strings(v, &mut parts);
-            parts.into_iter().next()
-        })
+        .and_then(first_string)
         .or_else(|| {
             addr.and_then(|a| a.get("hasAddressCity"))
                 .and_then(|c| c.get("rdfs:label"))
@@ -485,8 +464,8 @@ fn extract_location(val: &Value) -> Option<ParsedLocation> {
         });
 
     Some(ParsedLocation {
-        lat,
-        lon,
+        lat: coords.lat,
+        lon: coords.lon,
         address: street,
         postcode,
         city,
@@ -506,33 +485,27 @@ fn extract_contact(val: Option<&Value>) -> (Option<String>, Option<String>, Opti
     let Some(val) = val else {
         return (None, None, None);
     };
-    let nodes: Vec<&Value> = match val {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(_) => vec![val],
-        _ => return (None, None, None),
-    };
-
     let mut phones = Vec::new();
     let mut email = None;
     let mut website = None;
 
-    for node in nodes {
+    for node in jsonld_nodes(val) {
         if let Some(tel) = node.get("schema:telephone") {
             collect_strings(tel, &mut phones);
         }
         if email.is_none()
             && let Some(em) = node.get("schema:email")
         {
-            let mut list = Vec::new();
-            collect_strings(em, &mut list);
-            email = list.into_iter().find(|s| s.contains('@'));
+            email = collect_strings_vec(em)
+                .into_iter()
+                .find(|s| s.contains('@'));
         }
         if website.is_none()
             && let Some(hp) = node.get("foaf:homepage")
         {
-            let mut list = Vec::new();
-            collect_strings(hp, &mut list);
-            website = list.into_iter().find_map(|s| normalize_website(&s));
+            website = collect_strings_vec(hp)
+                .into_iter()
+                .find_map(|s| normalize_website(&s));
         }
     }
 
@@ -541,6 +514,16 @@ fn extract_contact(val: Option<&Value>) -> (Option<String>, Option<String>, Opti
         .and_then(|joined| normalize_phone(&joined));
 
     (phone, email, website)
+}
+
+fn collect_strings_vec(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_strings(val, &mut out);
+    out
+}
+
+fn first_string(val: &Value) -> Option<String> {
+    collect_strings_vec(val).into_iter().next()
 }
 
 fn collect_strings(val: &Value, out: &mut Vec<String>) {
@@ -565,13 +548,7 @@ fn collect_strings(val: &Value, out: &mut Vec<String>) {
 }
 
 fn extract_stars(val: Option<&Value>) -> Option<u8> {
-    let val = val?;
-    let reviews: Vec<&Value> = match val {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(_) => vec![val],
-        _ => return None,
-    };
-    for rev in reviews {
+    for rev in jsonld_nodes(val?) {
         let Some(rv) = rev.get("hasReviewValue") else {
             continue;
         };
@@ -598,32 +575,22 @@ fn extract_opening_periods(
 ) -> Vec<OpeningPeriod> {
     let mut periods = Vec::new();
     let mut collect_from_spec = |spec: &Value| {
-        let items: Vec<&Value> = match spec {
-            Value::Array(arr) => arr.iter().collect(),
-            Value::Object(_) => vec![spec],
-            _ => Vec::new(),
-        };
-        for item in items {
-            let from = item.get("schema:validFrom").and_then(parse_iso_month_day);
-            let through = item
-                .get("schema:validThrough")
-                .and_then(parse_iso_month_day);
-            if let (Some((sm, sd)), Some((em, ed))) = (from, through)
-                && let Some(period) = OpeningPeriod::new(sm, sd, em, ed)
-                && !periods.contains(&period)
-            {
-                periods.push(period);
+        for item in jsonld_nodes(spec) {
+            if let (Some(from), Some(through)) = (
+                item.get("schema:validFrom").and_then(parse_iso_month_day),
+                item.get("schema:validThrough")
+                    .and_then(parse_iso_month_day),
+            ) {
+                let period = OpeningPeriod::from_month_days(from, through);
+                if !periods.contains(&period) {
+                    periods.push(period);
+                }
             }
         }
     };
 
     if let Some(loc) = located_at {
-        let loc_nodes: Vec<&Value> = match loc {
-            Value::Array(arr) => arr.iter().collect(),
-            Value::Object(_) => vec![loc],
-            _ => Vec::new(),
-        };
-        for node in loc_nodes {
+        for node in jsonld_nodes(loc) {
             if let Some(spec) = node.get("schema:openingHoursSpecification") {
                 collect_from_spec(spec);
             }
@@ -637,18 +604,17 @@ fn extract_opening_periods(
     periods
 }
 
-fn parse_iso_month_day(val: &Value) -> Option<(u8, u8)> {
+fn parse_iso_month_day(val: &Value) -> Option<MonthDay> {
     let s = match val {
         Value::String(s) => s.as_str(),
         Value::Object(map) => map.get("@value")?.as_str()?,
         _ => return None,
     };
-    let date_part = s.trim().split('T').next()?;
-    let mut parts = date_part.split('-');
+    let mut parts = s.trim().split('T').next()?.split('-');
     let _year = parts.next()?;
     let month: u8 = parts.next()?.parse().ok()?;
     let day: u8 = parts.next()?.parse().ok()?;
-    ((1..=12).contains(&month) && (1..=31).contains(&day)).then_some((month, day))
+    MonthDay::new(month, day)
 }
 
 fn clean_opt(s: &str) -> Option<String> {

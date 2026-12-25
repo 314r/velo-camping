@@ -39,6 +39,19 @@ struct TileKey {
     y: i32,
 }
 
+struct TileGrid {
+    z: u8,
+    n: i32,
+    scale: f64,
+    tile_px: f64,
+    cx_n: f64,
+    cy_n: f64,
+    x_min: i32,
+    x_max: i32,
+    y_min: i32,
+    y_max: i32,
+}
+
 enum TileSlot {
     Loading,
     Ready(Arc<RenderImage>),
@@ -256,6 +269,27 @@ impl MapView {
         best.map(|(idx, _)| idx)
     }
 
+    fn visible_tile_grid(&self, bounds: Bounds<Pixels>) -> TileGrid {
+        let z = self.zoom.round().clamp(MIN_ZOOM, MAX_ZOOM) as u8;
+        let n = 1i32 << z;
+        let scale = TILE_SIZE * 2f64.powf(self.zoom);
+        let (cx_n, cy_n) = lat_lon_to_norm(self.center_lat, self.center_lon);
+        let half_w = f32::from(bounds.size.width) as f64 / (2.0 * scale);
+        let half_h = f32::from(bounds.size.height) as f64 / (2.0 * scale);
+        TileGrid {
+            z,
+            n,
+            scale,
+            tile_px: scale / f64::from(n),
+            cx_n,
+            cy_n,
+            x_min: ((cx_n - half_w) * f64::from(n)).floor() as i32,
+            x_max: ((cx_n + half_w) * f64::from(n)).floor() as i32,
+            y_min: (((cy_n - half_h) * f64::from(n)).floor() as i32).clamp(0, n - 1),
+            y_max: (((cy_n + half_h) * f64::from(n)).floor() as i32).clamp(0, n - 1),
+        }
+    }
+
     fn ensure_visible_tiles(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         if !self.show_tiles
             || bounds.size.width <= Pixels::ZERO
@@ -263,27 +297,18 @@ impl MapView {
         {
             return;
         }
-        let z = self.zoom.round().clamp(MIN_ZOOM, MAX_ZOOM) as u8;
-        let n = 1i32 << z;
-        let tile_scale = TILE_SIZE * f64::from(n);
-        let scale = TILE_SIZE * 2f64.powf(self.zoom);
-        let (cx_n, cy_n) = lat_lon_to_norm(self.center_lat, self.center_lon);
-        let half_w = f32::from(bounds.size.width) as f64 / (2.0 * scale);
-        let half_h = f32::from(bounds.size.height) as f64 / (2.0 * scale);
+        let g = self.visible_tile_grid(bounds);
 
-        let x_min = ((cx_n - half_w) * f64::from(n)).floor() as i32;
-        let x_max = ((cx_n + half_w) * f64::from(n)).floor() as i32;
-        let y_min = (((cy_n - half_h) * f64::from(n)).floor() as i32).clamp(0, n - 1);
-        let y_max = (((cy_n + half_h) * f64::from(n)).floor() as i32).clamp(0, n - 1);
-        let _ = tile_scale;
-
-        for ty in y_min..=y_max {
-            for tx in x_min..=x_max {
+        for ty in g.y_min..=g.y_max {
+            for tx in g.x_min..=g.x_max {
                 if self.in_flight_tiles >= MAX_CONCURRENT_TILE_FETCHES {
                     return;
                 }
-                let wx = tx.rem_euclid(n);
-                let key = TileKey { z, x: wx, y: ty };
+                let key = TileKey {
+                    z: g.z,
+                    x: tx.rem_euclid(g.n),
+                    y: ty,
+                };
                 if self.tiles.contains_key(&key) {
                     continue;
                 }
@@ -450,6 +475,13 @@ impl Render for MapView {
         )
         .size_full();
 
+        let tool_btn = |id: &'static str, label: &'static str, ic: IconName, cx: &gpui::App| {
+            button(id, "", ButtonVariant::Secondary, cx)
+                .p(rems(0.375))
+                .accessibility_label(label)
+                .child(icon(ic).size(rems(0.95)))
+        };
+
         let controls = div()
             .absolute()
             .top(rems(0.625))
@@ -463,38 +495,31 @@ impl Render for MapView {
             .border_color(t.border)
             .bg(t.background.opacity(0.92))
             .child(with_tooltip(
-                button("map-zoom-in", "", ButtonVariant::Secondary, cx)
-                    .p(rems(0.375))
-                    .accessibility_label("Zoom in")
-                    .child(icon(IconName::ZoomIn).size(rems(0.95)))
+                tool_btn("map-zoom-in", "Zoom in", IconName::ZoomIn, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.0, None, cx))),
                 "Zoom in",
             ))
             .child(with_tooltip(
-                button("map-zoom-out", "", ButtonVariant::Secondary, cx)
-                    .p(rems(0.375))
-                    .accessibility_label("Zoom out")
-                    .child(icon(IconName::ZoomOut).size(rems(0.95)))
+                tool_btn("map-zoom-out", "Zoom out", IconName::ZoomOut, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_by(-1.0, None, cx))),
                 "Zoom out",
             ))
             .when(has_track, |col| {
                 col.child(with_tooltip(
-                    button("map-fit", "", ButtonVariant::Secondary, cx)
-                        .p(rems(0.375))
-                        .accessibility_label("Fit to track")
-                        .child(icon(IconName::Maximize).size(rems(0.95)))
+                    tool_btn("map-fit", "Fit to track", IconName::Maximize, cx)
                         .on_click(cx.listener(|this, _, _, cx| this.fit_to_track(cx))),
                     "Fit map to track",
                 ))
             })
             .child(with_tooltip(
-                button("map-tiles-toggle", "", ButtonVariant::Secondary, cx)
-                    .p(rems(0.375))
-                    .selected(show_tiles)
-                    .accessibility_label("Toggle OSM map tiles")
-                    .child(icon(IconName::Globe).size(rems(0.95)))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(MapEvent::ToggleTiles))),
+                tool_btn(
+                    "map-tiles-toggle",
+                    "Toggle OSM map tiles",
+                    IconName::Globe,
+                    cx,
+                )
+                .selected(show_tiles)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(MapEvent::ToggleTiles))),
                 if show_tiles {
                     "Switch to vector-only map"
                 } else {
@@ -576,37 +601,29 @@ fn legend_dot(color: gpui::Hsla, label: &'static str) -> impl IntoElement {
 }
 
 fn paint_tiles(map: &MapView, bounds: Bounds<Pixels>, window: &mut Window) {
-    let z = map.zoom.round().clamp(MIN_ZOOM, MAX_ZOOM) as u8;
-    let n = 1i32 << z;
-    let scale = TILE_SIZE * 2f64.powf(map.zoom);
-    let tile_px = scale / f64::from(n);
-    let (cx_n, cy_n) = lat_lon_to_norm(map.center_lat, map.center_lon);
-
-    let half_w = f32::from(bounds.size.width) as f64 / (2.0 * scale);
-    let half_h = f32::from(bounds.size.height) as f64 / (2.0 * scale);
-    let x_min = ((cx_n - half_w) * f64::from(n)).floor() as i32;
-    let x_max = ((cx_n + half_w) * f64::from(n)).floor() as i32;
-    let y_min = (((cy_n - half_h) * f64::from(n)).floor() as i32).clamp(0, n - 1);
-    let y_max = (((cy_n + half_h) * f64::from(n)).floor() as i32).clamp(0, n - 1);
-
+    let g = map.visible_tile_grid(bounds);
     let center_x = f32::from(bounds.center().x) as f64;
     let center_y = f32::from(bounds.center().y) as f64;
+    let tile_size = size(
+        px(g.tile_px.ceil() as f32 + 1.0),
+        px(g.tile_px.ceil() as f32 + 1.0),
+    );
 
-    for ty in y_min..=y_max {
-        for tx in x_min..=x_max {
-            let wx = tx.rem_euclid(n);
-            let key = TileKey { z, x: wx, y: ty };
+    for ty in g.y_min..=g.y_max {
+        for tx in g.x_min..=g.x_max {
+            let key = TileKey {
+                z: g.z,
+                x: tx.rem_euclid(g.n),
+                y: ty,
+            };
             let Some(TileSlot::Ready(img)) = map.tiles.get(&key) else {
                 continue;
             };
-            let left = center_x + (f64::from(tx) / f64::from(n) - cx_n) * scale;
-            let top = center_y + (f64::from(ty) / f64::from(n) - cy_n) * scale;
+            let left = center_x + (f64::from(tx) / f64::from(g.n) - g.cx_n) * g.scale;
+            let top = center_y + (f64::from(ty) / f64::from(g.n) - g.cy_n) * g.scale;
             let tile_bounds = Bounds::new(
                 point(px(left.floor() as f32), px(top.floor() as f32)),
-                size(
-                    px(tile_px.ceil() as f32 + 1.0),
-                    px(tile_px.ceil() as f32 + 1.0),
-                ),
+                tile_size,
             );
             let _ = window.paint_image(
                 tile_bounds,
@@ -657,56 +674,45 @@ fn paint_vector_grid(
     }
 }
 
+fn build_track_path(points: &[Point<Pixels>], width: f32) -> Option<gpui::Path> {
+    let (&first, rest) = points.split_first()?;
+    let mut builder = PathBuilder::stroke(px(width));
+    builder.move_to(first);
+    for &pt in rest {
+        builder.line_to(pt);
+    }
+    builder.build().ok()
+}
+
+fn projected_track(map: &MapView, bounds: Bounds<Pixels>) -> Vec<Point<Pixels>> {
+    map.simplified_track
+        .iter()
+        .map(|&(lat, lon)| map.project_to_screen(lat, lon, bounds))
+        .collect()
+}
+
 fn paint_corridor(map: &MapView, bounds: Bounds<Pixels>, window: &mut Window) {
     let meters_per_px =
         156_543.033_92 * map.center_lat.to_radians().cos().abs().max(0.1) / 2f64.powf(map.zoom);
     let corridor_px = ((map.radius_km * 2000.0) / meters_per_px).clamp(10.0, 460.0) as f32;
-
-    let mut corridor_builder = PathBuilder::stroke(px(corridor_px));
-    let mut first = true;
-    for &(lat, lon) in &map.simplified_track {
-        let pt = map.project_to_screen(lat, lon, bounds);
-        if first {
-            corridor_builder.move_to(pt);
-            first = false;
-        } else {
-            corridor_builder.line_to(pt);
-        }
-    }
-    if let Ok(corridor) = corridor_builder.build() {
+    let pts = projected_track(map, bounds);
+    if let Some(corridor) = build_track_path(&pts, corridor_px) {
         let tint: gpui::Hsla = rgb(0xe11d48).into();
         window.paint_path(corridor, tint.opacity(0.14));
     }
 }
 
 fn paint_track_line(map: &MapView, bounds: Bounds<Pixels>, window: &mut Window) {
-    let mut shadow_builder = PathBuilder::stroke(px(9.0));
-    let mut casing_builder = PathBuilder::stroke(px(6.2));
-    let mut core_builder = PathBuilder::stroke(px(3.6));
-    let mut first = true;
-    for &(lat, lon) in &map.simplified_track {
-        let pt = map.project_to_screen(lat, lon, bounds);
-        if first {
-            shadow_builder.move_to(pt);
-            casing_builder.move_to(pt);
-            core_builder.move_to(pt);
-            first = false;
-        } else {
-            shadow_builder.line_to(pt);
-            casing_builder.line_to(pt);
-            core_builder.line_to(pt);
+    let pts = projected_track(map, bounds);
+    let dark: gpui::Hsla = rgb(0x09090b).into();
+    for (width, color) in [
+        (9.0, dark.opacity(0.85)),
+        (6.2, rgb(0xffffff).into()),
+        (3.6, rgb(0xe11d48).into()),
+    ] {
+        if let Some(path) = build_track_path(&pts, width) {
+            window.paint_path(path, color);
         }
-    }
-
-    if let Ok(shadow) = shadow_builder.build() {
-        let dark: gpui::Hsla = rgb(0x09090b).into();
-        window.paint_path(shadow, dark.opacity(0.85));
-    }
-    if let Ok(casing) = casing_builder.build() {
-        window.paint_path(casing, rgb(0xffffff));
-    }
-    if let Ok(core) = core_builder.build() {
-        window.paint_path(core, rgb(0xe11d48));
     }
 }
 

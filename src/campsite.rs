@@ -160,6 +160,10 @@ impl OpeningPeriod {
         Some(Self { start, end })
     }
 
+    pub const fn from_month_days(start: MonthDay, end: MonthDay) -> Self {
+        Self { start, end }
+    }
+
     pub const fn year_round() -> Self {
         Self {
             start: MonthDay { month: 1, day: 1 },
@@ -469,37 +473,26 @@ impl Campsite {
         format_opening_periods(&self.opening_periods).or_else(|| self.opening_hours.clone())
     }
 
-    pub fn open_status_on(&self, date: MonthDay) -> OpenStatus {
+    fn period_status(&self, mut pred: impl FnMut(OpeningPeriod) -> bool) -> OpenStatus {
         if self.opening_periods.is_empty() {
-            return OpenStatus::Unknown;
-        }
-        if self.opening_periods.iter().any(|p| p.contains(date)) {
+            OpenStatus::Unknown
+        } else if self.opening_periods.iter().copied().any(&mut pred) {
             OpenStatus::Open
         } else {
             OpenStatus::Closed
         }
+    }
+
+    pub fn open_status_on(&self, date: MonthDay) -> OpenStatus {
+        self.period_status(|p| p.contains(date))
     }
 
     pub fn open_status_in_month(&self, month: u8) -> OpenStatus {
-        if self.opening_periods.is_empty() {
-            return OpenStatus::Unknown;
-        }
-        if self.opening_periods.iter().any(|p| p.overlaps_month(month)) {
-            OpenStatus::Open
-        } else {
-            OpenStatus::Closed
-        }
+        self.period_status(|p| p.overlaps_month(month))
     }
 
     pub fn year_round_status(&self) -> OpenStatus {
-        if self.opening_periods.is_empty() {
-            return OpenStatus::Unknown;
-        }
-        if self.opening_periods.iter().any(|p| p.is_year_round()) {
-            OpenStatus::Open
-        } else {
-            OpenStatus::Closed
-        }
+        self.period_status(OpeningPeriod::is_year_round)
     }
 
     pub fn matches_search(&self, terms: &[String]) -> bool {
@@ -521,21 +514,59 @@ impl Campsite {
             haystack.contains(term.as_str()) || haystack_norm.contains(&t)
         })
     }
+    #[cfg(test)]
+    pub fn fixture(id: &str, name: &str, lat: f64, lon: f64) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            lat,
+            lon,
+            phone: None,
+            email: None,
+            website: None,
+            address: None,
+            postcode: None,
+            city: None,
+            stars: None,
+            municipal: false,
+            tents: Some(true),
+            campervan_only: false,
+            opening_hours: None,
+            opening_periods: Vec::new(),
+            source: DataSource::Osm,
+            osm_url: None,
+        }
+    }
 }
 
 pub fn is_excluded_by_text(name: &str, description: &str) -> bool {
+    const ALWAYS_EXCLUDED: &[&str] = &[
+        "naturist",
+        "nudist",
+        "fkk",
+        "auberge de jeunesse",
+        "auberges de jeunesse",
+        "youth hostel",
+        "centre international de sejour",
+        "hostelling international",
+    ];
+    const NON_CAMPING_NAMES: &[&str] = &[
+        "gite ",
+        "gites ",
+        "gite-",
+        "gite d'etape",
+        "gite rural",
+        "chambre d'hote",
+        "chambres d'hote",
+        "refuge ",
+        "hotel ",
+        "parc residentiel de loisirs",
+        "village vacances",
+        "residence de tourisme",
+    ];
+
     let combined = strip_accents(&format!("{name} {description}").to_lowercase());
-
-    if combined.contains("naturist") || combined.contains("nudist") || combined.contains("fkk") {
-        return true;
-    }
-
-    if combined.contains("auberge de jeunesse")
-        || combined.contains("auberges de jeunesse")
-        || combined.contains("youth hostel")
-        || combined.contains("centre international de sejour")
-        || combined.contains("hostelling international")
-    {
+    if ALWAYS_EXCLUDED.iter().any(|kw| combined.contains(kw)) {
         return true;
     }
 
@@ -544,48 +575,30 @@ pub fn is_excluded_by_text(name: &str, description: &str) -> bool {
         || name_norm.contains("camp ")
         || name_norm.starts_with("camp")
         || name_norm.contains("aire naturelle");
-    if !mentions_camping {
-        for kw in [
-            "gite ",
-            "gites ",
-            "gite-",
-            "gite d'etape",
-            "gite rural",
-            "chambre d'hote",
-            "chambres d'hote",
-            "refuge ",
-            "hotel ",
-            "parc residentiel de loisirs",
-            "village vacances",
-            "residence de tourisme",
-        ] {
-            if name_norm.contains(kw) || name_norm == kw.trim() {
-                return true;
-            }
-        }
-    }
-
-    false
+    !mentions_camping
+        && NON_CAMPING_NAMES
+            .iter()
+            .any(|kw| name_norm.contains(kw) || name_norm == kw.trim())
 }
 
 pub fn is_campervan_only_name(name: &str, tents: Option<bool>) -> bool {
-    if tents == Some(false) {
-        return true;
+    if let Some(has_tents) = tents {
+        return !has_tents;
     }
-    if tents == Some(true) {
-        return false;
-    }
+    const AIRE_CONTAINS: &[&str] = &[
+        "aire de camping-car",
+        "aire camping-car",
+        "aire de camping car",
+        "aire camping car",
+        "camping-car park",
+        "camping car park",
+        "stationnement camping-car",
+        "aire de services camping-car",
+        "aire de service camping-car",
+        "aires de camping-car",
+    ];
     let norm = strip_accents(&name.to_lowercase());
-    let looks_like_aire = norm.contains("aire de camping-car")
-        || norm.contains("aire camping-car")
-        || norm.contains("aire de camping car")
-        || norm.contains("aire camping car")
-        || norm.contains("camping-car park")
-        || norm.contains("camping car park")
-        || norm.contains("stationnement camping-car")
-        || norm.contains("aire de services camping-car")
-        || norm.contains("aire de service camping-car")
-        || norm.contains("aires de camping-car")
+    let looks_like_aire = AIRE_CONTAINS.iter().any(|kw| norm.contains(kw))
         || norm.starts_with("aire cc ")
         || norm.starts_with("aire c-car");
     looks_like_aire && !norm.contains("camping de mon village")
@@ -615,20 +628,24 @@ fn normalize_single_phone(raw: &str) -> Option<String> {
         return None;
     }
 
-    if !has_plus && digits.len() == 10 && digits.starts_with('0') && !digits.starts_with("00") {
-        return Some(format_french_9(&digits[1..]));
-    }
-    if !has_plus && digits.starts_with("0033") {
-        let rest = digits[4..].trim_start_matches('0');
-        if rest.len() == 9 {
-            return Some(format_french_9(rest));
-        }
-    }
-    if has_plus && digits.starts_with("33") {
-        let rest = digits[2..].trim_start_matches('0');
-        if rest.len() == 9 {
-            return Some(format_french_9(rest));
-        }
+    let french_9 = if !has_plus
+        && digits.len() == 10
+        && digits.starts_with('0')
+        && !digits.starts_with("00")
+    {
+        Some(&digits[1..])
+    } else if let Some(rest) = (!has_plus)
+        .then(|| digits.strip_prefix("0033"))
+        .flatten()
+        .or_else(|| has_plus.then(|| digits.strip_prefix("33")).flatten())
+    {
+        let rest = rest.trim_start_matches('0');
+        (rest.len() == 9).then_some(rest)
+    } else {
+        None
+    };
+    if let Some(d) = french_9 {
+        return Some(format_french_9(d));
     }
 
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -708,32 +725,25 @@ pub fn deduplicate_and_merge(mut items: Vec<Campsite>) -> Vec<Campsite> {
 }
 
 fn richness_score(c: &Campsite) -> u8 {
-    let mut score = 0u8;
-    if !is_unnamed(&c.name) {
-        score += 4;
+    [
+        (!is_unnamed(&c.name), 4),
+        (c.has_phone(), 4),
+        (!c.opening_periods.is_empty(), 2),
+        (c.website.is_some(), 2),
+        (c.stars.is_some(), 1),
+        (c.city.is_some(), 1),
+        (c.email.is_some(), 1),
+        (c.source == DataSource::Osm, 1),
+    ]
+    .into_iter()
+    .filter_map(|(ok, w)| ok.then_some(w))
+    .sum()
+}
+
+fn fill_if_none<T>(dst: &mut Option<T>, src: Option<T>) {
+    if dst.is_none() {
+        *dst = src;
     }
-    if c.has_phone() {
-        score += 4;
-    }
-    if !c.opening_periods.is_empty() {
-        score += 2;
-    }
-    if c.website.is_some() {
-        score += 2;
-    }
-    if c.stars.is_some() {
-        score += 1;
-    }
-    if c.city.is_some() {
-        score += 1;
-    }
-    if c.email.is_some() {
-        score += 1;
-    }
-    if c.source == DataSource::Osm {
-        score += 1;
-    }
-    score
 }
 
 fn merge_into(dst: &mut Campsite, src: Campsite) {
@@ -743,43 +753,23 @@ fn merge_into(dst: &mut Campsite, src: Campsite) {
     if is_unnamed(&dst.name) && !is_unnamed(&src.name) {
         dst.name = src.name;
     }
-    if dst.phone.is_none() {
-        dst.phone = src.phone;
-    }
-    if dst.email.is_none() {
-        dst.email = src.email;
-    }
-    if dst.website.is_none() {
-        dst.website = src.website;
-    }
-    if dst.address.is_none() {
-        dst.address = src.address;
-    }
-    if dst.postcode.is_none() {
-        dst.postcode = src.postcode;
-    }
-    if dst.city.is_none() {
-        dst.city = src.city;
-    }
-    if dst.stars.is_none() {
-        dst.stars = src.stars;
-    }
-    if dst.opening_hours.is_none() {
-        dst.opening_hours = src.opening_hours;
-    }
+    fill_if_none(&mut dst.phone, src.phone);
+    fill_if_none(&mut dst.email, src.email);
+    fill_if_none(&mut dst.website, src.website);
+    fill_if_none(&mut dst.address, src.address);
+    fill_if_none(&mut dst.postcode, src.postcode);
+    fill_if_none(&mut dst.city, src.city);
+    fill_if_none(&mut dst.stars, src.stars);
+    fill_if_none(&mut dst.opening_hours, src.opening_hours);
     for p in src.opening_periods {
         if !dst.opening_periods.contains(&p) {
             dst.opening_periods.push(p);
         }
     }
     dst.opening_periods.sort();
-    if dst.osm_url.is_none() {
-        dst.osm_url = src.osm_url;
-    }
+    fill_if_none(&mut dst.osm_url, src.osm_url);
     dst.municipal |= src.municipal;
-    if dst.tents.is_none() {
-        dst.tents = src.tents;
-    }
+    fill_if_none(&mut dst.tents, src.tents);
     dst.campervan_only &= src.campervan_only;
 }
 
@@ -907,24 +897,11 @@ mod tests {
         source: DataSource,
     ) -> Campsite {
         Campsite {
-            id: format!("{name}-{lat}"),
-            name: name.to_owned(),
-            lat,
-            lon,
             phone: phone.and_then(normalize_phone),
-            email: None,
-            website: None,
-            address: None,
-            postcode: None,
             city: Some("Blois".to_owned()),
-            stars: None,
-            municipal: false,
             tents: None,
-            campervan_only: false,
-            opening_hours: None,
-            opening_periods: Vec::new(),
             source,
-            osm_url: None,
+            ..Campsite::fixture(&format!("{name}-{lat}"), name, lat, lon)
         }
     }
 

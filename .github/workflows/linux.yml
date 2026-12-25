@@ -36,7 +36,6 @@ jobs:
           restore-keys: linux-${{ hashFiles('Cargo.lock', 'mise.toml') }}-
       - run: cargo fetch --locked
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: bin/test --locked
       - run: tools/prove-guards
 
@@ -47,4 +46,5 @@ jobs:
       - uses: jdx/mise-action@v2
         with:
           install: false
+      - run: mise install java@temurin-25.0.5.1+2.0.LTS
       - run: verify/check

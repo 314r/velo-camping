@@ -6,4 +6,4 @@ cd "$(dirname "$0")/.."
 tools/lint
 mise x -- cargo test "$@"
 mise x -- cargo test --features mac-look "$@"
-mise x -- cargo clippy --all-targets -- -D warnings
+mise x -- cargo clippy "$@" --all-targets -- -D warnings

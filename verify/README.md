@@ -37,8 +37,8 @@ Two real races existed in `ca61a5f` before `QueryTracker` (`c15e116`):
 ## Bounds, assumptions, and exclusions
 
 - **Bounds (`promise`):** 2 distinct tracks (`t1`, `t2`), 2 radii (`5`, `10`), `MaxId = 4` spawned queries, `MaxDtVer = 2` DATAtourisme sync generations.
-- **Assumptions:** GPUI main-thread handlers run one at a time without preemption; each `spawn_query_task` background job returns at most once; `QueryId` does not wrap around 2^64.
-- **Left out:** In-memory UI filters (stars, opening dates, phone, municipal, search text), HTTP retries inside `overpass::fetch_corridor`, BAN reverse geocoding latency, and map tile downloads. A pass covers this state machine within these bounds, not the whole application.
+- **Assumptions:** GPUI main-thread handlers run one at a time without preemption; each `spawn_query_task` background job returns at most once; `QueryId` does not wrap around 2^64. Overwriting `self.query_task = Some(...)` in `src/app.rs` also drops the previous GPUI task handle, making the TLA+ model's arbitrary completion ordering strictly more conservative than runtime.
+- **Left out:** In-memory UI filters (stars, opening dates, phone, municipal, search text), HTTP retries inside `overpass::fetch_corridor_from_endpoints`, BAN reverse geocoding latency, map tile downloads, and the synchronous DATAtourisme preview inside `spawn_query_task` (which only populates current-params French matches when `datatourisme` is non-empty, in which case `query_track_campsites` falls back to DATAtourisme instead of returning `Err`). A pass covers this state machine within these bounds, not the whole application.
 
 ## Bug or modeling error?
 

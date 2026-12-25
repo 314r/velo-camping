@@ -103,6 +103,10 @@ def uniform_list_rows_are_full_width(files):
             window_text = text[call.start() : call.start() + 4000]
             row_match = re.search(r"div\(\)\s*\n?\s*\.id\(", window_text)
             if not row_match:
+                yield (
+                    f"{name}:{line_number(text, call.start())}: uniform_list call has no recognizable "
+                    "row container `div().id(...)` in tools/lint; keep rows full-width with .w_full() and update tools/lint if refactored"
+                )
                 continue
             row_start = call.start() + row_match.start()
             child_match = re.search(r"\.child\(", text[row_start : row_start + 1500])
@@ -129,7 +133,9 @@ def popover_menu_items_do_not_clip_text(files):
     block_offset = ui_src.find(block, impl_match.start())
 
     panel_match = re.search(r"let\s+panel\s*=\s*div\(\)[\s\S]*?\.on_mouse_down_out", block)
-    if panel_match:
+    if not panel_match:
+        yield f"src/ui.rs:{line_number(ui_src, block_offset)}: PopoverMenu panel builder not found; keep .min_w()/.max_w() and update tools/lint if renamed"
+    else:
         panel_text = panel_match.group(0)
         if re.search(r"\.w\(", panel_text) or ".min_w(" not in panel_text:
             yield (
@@ -139,7 +145,9 @@ def popover_menu_items_do_not_clip_text(files):
             )
 
     item_match = re.search(r'button\(\("popover-item",\s*index\)[\s\S]*?\.on_hover', block)
-    if item_match:
+    if not item_match:
+        yield f"src/ui.rs:{line_number(ui_src, block_offset)}: PopoverMenu item button not found; keep .min_h()/.whitespace_nowrap() and update tools/lint if renamed"
+    else:
         item_text = item_match.group(0)
         item_line = line_number(ui_src, block_offset + item_match.start())
         if re.search(r"(?<!min_)\.h\(", item_text) or ".min_h(" not in item_text:
@@ -213,10 +221,14 @@ def datatourisme_prefilter_covers_accepted_types(files):
     needles = [bytes(n, "utf-8").decode("unicode_escape") for n in raw_needles]
 
     camping_stmt = re.search(r"let\s+is_camping\s*=[\s\S]*?;", parse_body)
-    if not camping_stmt:
-        return
-    accepted_types = re.findall(r'==\s*"([A-Za-z0-9_]+)"', camping_stmt.group(0))
     hint_line = line_number(src, hint_match.start())
+    if not camping_stmt:
+        yield f"src/sources/datatourisme.rs:{hint_line}: missing `let is_camping = ...;` statement in parse_datatourisme_object"
+        return
+    accepted_types = re.findall(r'"([A-Z][A-Za-z0-9_]+)"', camping_stmt.group(0))
+    if not accepted_types:
+        yield f"src/sources/datatourisme.rs:{hint_line}: could not extract accepted @type names from is_camping"
+        return
     for type_name in accepted_types:
         short_sample = f'"{type_name}"'
         uri_sample = f'"https://www.datatourisme.fr/ontology/core#{type_name}"'

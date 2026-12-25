@@ -1,0 +1,16 @@
+Mistake: oversized corner_radii (px(999.)) on map marker paint_quad caused GPUI's wgpu quad shader to discard every circular campsite marker
+Run: tools/lint
+Says: oversized corner_radii
+
+diff --git a/src/map.rs b/src/map.rs
+index 0000000..1111111 100644
+--- a/src/map.rs
++++ b/src/map.rs
+@@ -798,6 +798,6 @@ fn paint_circle(center: Point<Pixels>, radius: f32, color: gpui::Hsla, window: &
+         ),
+         color,
+     );
+-    quad.corner_radii = px(r).into();
++    quad.corner_radii = px(999.).into();
+     window.paint_quad(quad);
+ }

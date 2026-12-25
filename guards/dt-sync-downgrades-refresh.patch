@@ -1,0 +1,21 @@
+Mistake: DATAtourisme sync completion started a cached query without preserving an in-flight manual Refresh's force_refresh flag
+Run: mise x -- cargo test query::tests
+Says: dt_sync_completion_preserves_in_flight_forced_refresh
+
+diff --git a/src/query.rs b/src/query.rs
+index 0000000..1111111 100644
+--- a/src/query.rs
++++ b/src/query.rs
+@@ -51,11 +51,6 @@ impl QueryTracker {
+     pub fn start_query(&mut self, params: QueryParams, force_refresh: bool) -> (QueryTicket, bool) {
+         let params_changed = self.current_params.as_ref() != Some(&params);
+-        let preserved_force = if params_changed {
+-            force_refresh
+-        } else {
+-            force_refresh
+-                || matches!(&self.phase, QueryPhase::Running(active) if active.force_refresh)
+-        };
++        let preserved_force = force_refresh;
+ 
+         if params_changed {
+             self.displayed_params = None;

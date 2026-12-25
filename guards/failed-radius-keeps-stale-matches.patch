@@ -1,0 +1,18 @@
+Mistake: changing corridor radius without clearing displayed matches left old radius results visible if the new Overpass query failed
+Run: mise x -- cargo test query::tests
+Says: changing_radius_clears_stale_display_even_if_new_query_fails
+
+diff --git a/src/query.rs b/src/query.rs
+index 0000000..1111111 100644
+--- a/src/query.rs
++++ b/src/query.rs
+@@ -58,9 +58,6 @@ impl QueryTracker {
+                 || matches!(&self.phase, QueryPhase::Running(active) if active.force_refresh)
+         };
+ 
+-        if params_changed {
+-            self.displayed_params = None;
+-        }
+         self.current_params = Some(params.clone());
+         self.next_id = self.next_id.wrapping_add(1);
+         let ticket = QueryTicket {

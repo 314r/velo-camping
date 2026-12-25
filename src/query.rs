@@ -125,6 +125,11 @@ impl QueryTracker {
             && self.displayed_params == self.current_params
             && self.displayed_dt_version == self.dt_version
     }
+
+    #[cfg(test)]
+    pub fn displayed_params(&self) -> Option<&QueryParams> {
+        self.displayed_params.as_ref()
+    }
 }
 
 #[cfg(test)]
@@ -171,8 +176,13 @@ mod tests {
             clear2,
             "changing radius must clear old matches before fetching"
         );
+        assert!(
+            tracker.displayed_params().is_none(),
+            "changing radius must clear stale displayed_params immediately"
+        );
         assert!(tracker.fail_query(&t2));
         assert!(!tracker.is_loading());
+        assert!(tracker.displayed_params().is_none());
         assert!(!tracker.current_displayed_matches());
     }
 }

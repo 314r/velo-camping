@@ -1,0 +1,53 @@
+Mistake: Markdown export formatted MatchedCampsite directly and dropped full street addresses while CSV/GPX diverged
+Run: tools/lint
+Says: ExportRow::from_match
+Run: mise x -- cargo test export::tests
+Says: every_export_format_includes_phone_full_address_and_opening_hours
+
+diff --git a/src/export.rs b/src/export.rs
+index 0000000..1111111 100644
+--- a/src/export.rs
++++ b/src/export.rs
+@@ -223,28 +223,30 @@ pub fn to_markdown(track: &GpxTrack, radius_km: f64, matches: &[MatchedCampsite]
+     out.push_str("| km | Detour | Campsite | Phone | Address | Open | Stars | Website |\n");
+     out.push_str("|---:|---:|---|---|---|---|---:|---|\n");
+-    for row in matches.iter().map(ExportRow::from_match) {
+-        let phone = row.phone.unwrap_or("—");
+-        let address = row.full_address.as_deref().unwrap_or("—");
+-        let open = row.opening_hours.as_deref().unwrap_or("—");
+-        let stars = row
++    for m in matches {
++        let c = &m.campsite;
++        let phone = c.phone.as_deref().unwrap_or("—");
++        let city = c.city.as_deref().unwrap_or("—");
++        let open = c.opening_summary().unwrap_or_else(|| "—".into());
++        let stars = c
+             .stars
+             .map(|n| "★".repeat(usize::from(n)))
+             .unwrap_or_else(|| "—".into());
+-        let website = row
++        let website = c
+             .website
++            .as_deref()
+             .map(|u| format!("[link]({u})"))
+             .unwrap_or_else(|| "—".into());
+         let _ = writeln!(
+             out,
+             "| {:.1} | +{:.1} km ({}) | {} | {} | {} | {} | {} | {} |",
+-            row.route_km,
+-            row.detour_km,
+-            row.side_short,
+-            escape_md(row.name),
++            m.route_km,
++            m.detour_km,
++            m.side.short(),
++            escape_md(&c.name),
+             escape_md(phone),
+-            escape_md(address),
+-            escape_md(open),
++            escape_md(city),
++            escape_md(&open),
+             stars,
+             website,
+         );
+     }

@@ -1,0 +1,16 @@
+Mistake: DATAtourisme streaming pre-filter only checked quoted Camping strings, silently dropping NaturalArea and full-URI @type records
+Run: tools/lint
+Says: NaturalArea
+Run: mise x -- cargo test sources::datatourisme::tests
+Says: streams_graph_extracts_phones_and_filters_non_campsites
+
+diff --git a/src/sources/datatourisme.rs b/src/sources/datatourisme.rs
+index 0000000..1111111 100644
+--- a/src/sources/datatourisme.rs
++++ b/src/sources/datatourisme.rs
+@@ -255,3 +255,4 @@ pub fn parse_graph_stream<R: Read>(
+ fn contains_camping_hint(bytes: &[u8]) -> bool {
+-    find_bytes(bytes, b"Camping").is_some() || find_bytes(bytes, b"NaturalArea").is_some()
++    find_bytes(bytes, b"\"Camping\"").is_some()
++        || find_bytes(bytes, b"\"CampingAndCaravanning\"").is_some()
+ }

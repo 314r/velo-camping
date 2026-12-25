@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Checks repository invariants that no Rust compiler or Clippy lint knows.
+
+Each error message names the fix. Run by bin/test and in CI. guards/ holds
+past mistakes these rules catch, and tools/prove-guards puts each mistake back
+to prove the guard catches it.
+"""
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SKIP_PREFIXES = ("LICENSES/", "THIRD-PARTY-LICENSES.txt", "Cargo.lock", "guards/", "tools/lint", "verify/")
+
+
+def tracked():
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "-co", "--exclude-standard"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    for name in filter(None, listed.split("\0")):
+        path = ROOT / name
+        if name.startswith(SKIP_PREFIXES) or not path.is_file():
+            continue
+        try:
+            yield name, path.read_text()
+        except UnicodeDecodeError:
+            continue
+
+
+def line_number(text, offset):
+    return text.count("\n", 0, offset) + 1
+
+
+def extract_brace_block(text, start_idx):
+    open_idx = text.find("{", start_idx)
+    if open_idx == -1:
+        return None
+    depth = 0
+    in_str = False
+    escape = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx : idx + 1]
+    return None
+
+
+def no_unclamped_quad_radii(files):
+    """GPUI paint_quad does not clamp corner_radii to size/2; px(999.) hid every map pin."""
+    huge_radius = re.compile(r"corner_radii\s*=\s*px\(\s*(?:99|100|[1-9]\d{2,})")
+    for name, text in files.items():
+        if not name.startswith("src/") or not name.endswith(".rs"):
+            continue
+        for match in huge_radius.finditer(text):
+            yield (
+                f"{name}:{line_number(text, match.start())}: sets an oversized corner_radii on a "
+                "paint_quad, which GPUI's quad shader does not clamp and discards entirely. "
+                "Use paint_circle(center, radius, color, window) or clamp corner_radii to min(w, h) / 2"
+            )
+
+    map_src = files.get("src/map.rs")
+    if map_src is not None:
+        fn_match = re.search(r"\bfn\s+paint_circle\b", map_src)
+        paint_circle_span = (-1, -1)
+        if fn_match:
+            block = extract_brace_block(map_src, fn_match.start())
+            if block:
+                paint_circle_span = (fn_match.start(), fn_match.start() + map_src[fn_match.start() :].find(block) + len(block))
+        for match in re.finditer(r"\.corner_radii\s*=", map_src):
+            if not (paint_circle_span[0] <= match.start() <= paint_circle_span[1]):
+                yield (
+                    f"src/map.rs:{line_number(map_src, match.start())}: sets quad.corner_radii directly "
+                    "outside paint_circle. Route circular map markers through paint_circle so radii stay clamped to px(r)"
+                )
+
+
+def uniform_list_rows_are_full_width(files):
+    """uniform_list lays out rows with Definite(w) without stretching; missing .w_full() truncates dividers."""
+    for name, text in files.items():
+        if not name.startswith("src/") or not name.endswith(".rs"):
+            continue
+        for call in re.finditer(r"\buniform_list\s*\(", text):
+            window_text = text[call.start() : call.start() + 4000]
+            row_match = re.search(r"div\(\)\s*\n?\s*\.id\(", window_text)
+            if not row_match:
+                continue
+            row_start = call.start() + row_match.start()
+            child_match = re.search(r"\.child\(", text[row_start : row_start + 1500])
+            header = text[row_start : row_start + (child_match.start() if child_match else 1500)]
+            if ".w_full()" not in header:
+                yield (
+                    f"{name}:{line_number(text, row_start)}: uniform_list row container omits .w_full(), "
+                    "which shrinks rows to text width and cuts off bottom separators. Add .w_full() on the row div"
+                )
+
+
+def popover_menu_items_do_not_clip_text(files):
+    """Fixed .w()/.h() on PopoverMenu wrapped long labels outside their hover highlight."""
+    ui_src = files.get("src/ui.rs")
+    if ui_src is None:
+        return
+    impl_match = re.search(r"impl\s+RenderOnce\s+for\s+PopoverMenu\b", ui_src)
+    if not impl_match:
+        yield "src/ui.rs:1: missing RenderOnce impl for PopoverMenu"
+        return
+    block = extract_brace_block(ui_src, impl_match.start())
+    if block is None:
+        return
+    block_offset = ui_src.find(block, impl_match.start())
+
+    panel_match = re.search(r"let\s+panel\s*=\s*div\(\)[\s\S]*?\.on_mouse_down_out", block)
+    if panel_match:
+        panel_text = panel_match.group(0)
+        if re.search(r"\.w\(", panel_text) or ".min_w(" not in panel_text:
+            yield (
+                f"src/ui.rs:{line_number(ui_src, block_offset + panel_match.start())}: PopoverMenu panel "
+                "uses a fixed width instead of .min_w()/.max_w(). Use .min_w(rems(...)).max_w(rems(...)) "
+                "so wide menu labels fit on one line"
+            )
+
+    item_match = re.search(r'button\(\("popover-item",\s*index\)[\s\S]*?\.on_hover', block)
+    if item_match:
+        item_text = item_match.group(0)
+        item_line = line_number(ui_src, block_offset + item_match.start())
+        if re.search(r"(?<!min_)\.h\(", item_text) or ".min_h(" not in item_text:
+            yield (
+                f"src/ui.rs:{item_line}: PopoverMenu item uses fixed .h() instead of .min_h(), "
+                "clipping hover highlight if text wraps. Use .min_h(rems(1.75)) with .whitespace_nowrap()"
+            )
+        if ".whitespace_nowrap()" not in item_text:
+            yield (
+                f"src/ui.rs:{item_line}: PopoverMenu item omits .whitespace_nowrap(), letting long "
+                "labels wrap out of alignment. Add .whitespace_nowrap() to the label container"
+            )
+
+
+def export_formats_use_export_row(files):
+    """All export formats must project through ExportRow so phone, full_address, and opening_hours never drift."""
+    src = files.get("src/export.rs")
+    if src is None:
+        return
+    struct_match = re.search(r"struct\s+ExportRow\b", src)
+    if not struct_match:
+        yield "src/export.rs:1: missing ExportRow projection struct. Define ExportRow and project every export format through ExportRow::from_match"
+        return
+    struct_block = extract_brace_block(src, struct_match.start()) or ""
+    for field in ("phone:", "full_address:", "opening_hours:"):
+        if field not in struct_block:
+            yield (
+                f"src/export.rs:{line_number(src, struct_match.start())}: ExportRow omits `{field[:-1]}`. "
+                "Keep phone, full_address, and opening_hours on ExportRow so every format exports them"
+            )
+
+    for fn_name in ("to_csv", "to_gpx_waypoints", "to_markdown", "to_json"):
+        fn_match = re.search(rf"\bpub\s+fn\s+{fn_name}\b", src)
+        if not fn_match:
+            continue
+        body = extract_brace_block(src, fn_match.start()) or ""
+        if "ExportRow::from_match" not in body:
+            yield (
+                f"src/export.rs:{line_number(src, fn_match.start())}: `{fn_name}` formats MatchedCampsite "
+                "directly instead of projecting through ExportRow::from_match. Use ExportRow::from_match "
+                "so phone, full_address, and opening_hours stay aligned across formats"
+            )
+
+
+def the_look_is_asked_of_one_const(files):
+    """Checking target_os directly prevents --features mac-look from testing macOS layout on Linux."""
+    asks = re.compile(r'target_os\s*=\s*"(macos|linux)"|target_vendor|consts::OS|is_mac\(|"mac-look"')
+    for name, text in files.items():
+        if not name.startswith("src/") or name in ("src/look.rs", "src/macos.rs"):
+            continue
+        for match in asks.finditer(text):
+            yield (
+                f"{name}:{line_number(text, match.start())}: asks which OS this is, so Linux never tests "
+                "macOS layout. Ask look::MAC (enabled by --features mac-look), and put AppKit calls in src/macos.rs"
+            )
+
+
+def datatourisme_prefilter_covers_accepted_types(files):
+    """contains_camping_hint silently dropped NaturalArea and full-URI @type values."""
+    src = files.get("src/sources/datatourisme.rs")
+    if src is None:
+        return
+    hint_match = re.search(r"\bfn\s+contains_camping_hint\b", src)
+    parse_match = re.search(r"\bfn\s+parse_datatourisme_object\b", src)
+    if not hint_match or not parse_match:
+        return
+    hint_body = extract_brace_block(src, hint_match.start()) or ""
+    parse_body = extract_brace_block(src, parse_match.start()) or ""
+
+    raw_needles = re.findall(r'b"((?:\\.|[^"\\])*)"', hint_body)
+    needles = [bytes(n, "utf-8").decode("unicode_escape") for n in raw_needles]
+
+    camping_stmt = re.search(r"let\s+is_camping\s*=[\s\S]*?;", parse_body)
+    if not camping_stmt:
+        return
+    accepted_types = re.findall(r'==\s*"([A-Za-z0-9_]+)"', camping_stmt.group(0))
+    hint_line = line_number(src, hint_match.start())
+    for type_name in accepted_types:
+        short_sample = f'"{type_name}"'
+        uri_sample = f'"https://www.datatourisme.fr/ontology/core#{type_name}"'
+        if not any(n in short_sample and n in uri_sample for n in needles):
+            yield (
+                f"src/sources/datatourisme.rs:{hint_line}: contains_camping_hint does not match "
+                f"accepted @type `{type_name}` in both short and full-URI forms. Add an unquoted "
+                f"substring check for `{type_name}` in contains_camping_hint"
+            )
+
+
+RULES = [
+    no_unclamped_quad_radii,
+    uniform_list_rows_are_full_width,
+    popover_menu_items_do_not_clip_text,
+    export_formats_use_export_row,
+    the_look_is_asked_of_one_const,
+    datatourisme_prefilter_covers_accepted_types,
+]
+
+
+def main():
+    files = dict(tracked())
+    problems = [problem for rule in RULES for problem in rule(files)]
+    for problem in problems:
+        print(problem)
+    print(f"{'FAIL' if problems else 'PASS'} tools/lint: {len(RULES)} rules, {len(files)} files")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

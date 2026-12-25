@@ -1,0 +1,17 @@
+Mistake: fixed .h(rems(1.75)) on PopoverMenu items clipped the hover highlight when a wide export menu label wrapped
+Run: tools/lint
+Says: fixed .h() instead of .min_h()
+
+diff --git a/src/ui.rs b/src/ui.rs
+index 0000000..1111111 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -668,7 +668,7 @@ impl RenderOnce for PopoverMenu {
+                         .focusable(false)
+                         .disabled(disabled)
+                         .w_full()
+-                        .min_h(rems(1.75))
++                        .h(rems(1.75))
+                         .py(rems(0.25))
+                         .px(rems(0.5))
+                         .justify_start()

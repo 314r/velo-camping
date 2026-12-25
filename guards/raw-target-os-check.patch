@@ -1,0 +1,15 @@
+Mistake: checking cfg!(target_os = "macos") directly bypasses --features mac-look so Linux CI cannot test macOS UI layout
+Run: tools/lint
+Says: look::MAC
+
+diff --git a/src/title_bar.rs b/src/title_bar.rs
+index 0000000..1111111 100644
+--- a/src/title_bar.rs
++++ b/src/title_bar.rs
+@@ -2,5 +2,5 @@ use crate::{config::BASE_REM_SIZE, look::MAC, macos};
+ use gpui::{Div, MouseButton, Pixels, Point, TitlebarOptions, Window, point, prelude::*, px};
+ use std::{cell::Cell, rc::Rc};
+ 
+-pub const DRAWN: bool = MAC;
++pub const DRAWN: bool = cfg!(target_os = "macos");
+ pub const BAR_HEIGHT: f32 = 2.75;

@@ -64,14 +64,39 @@ pub enum MapEvent {
     ToggleTiles,
 }
 
+struct ViewportProjection {
+    center_x: f64,
+    center_y: f64,
+    cx_n: f64,
+    cy_n: f64,
+    scale: f64,
+}
+
+impl ViewportProjection {
+    #[inline]
+    fn norm_to_screen(&self, nx: f64, ny: f64) -> Point<Pixels> {
+        point(
+            px((self.center_x + (nx - self.cx_n) * self.scale) as f32),
+            px((self.center_y + (ny - self.cy_n) * self.scale) as f32),
+        )
+    }
+
+    #[inline]
+    fn lat_lon_to_screen(&self, lat: f64, lon: f64) -> Point<Pixels> {
+        let (nx, ny) = lat_lon_to_norm(lat, lon);
+        self.norm_to_screen(nx, ny)
+    }
+}
+
 pub struct MapView {
     center_lat: f64,
     center_lon: f64,
     zoom: f64,
     track: Option<Arc<GpxTrack>>,
-    simplified_track: Vec<(f64, f64)>,
+    simplified_track_norm: Vec<(f64, f64)>,
     radius_km: f64,
     matches: Vec<MatchedCampsite>,
+    match_norm: Vec<(f64, f64)>,
     selected: Option<usize>,
     hovered: Option<usize>,
     show_tiles: bool,
@@ -93,9 +118,10 @@ impl MapView {
             center_lon: FRANCE_CENTER_LON,
             zoom: FRANCE_DEFAULT_ZOOM,
             track: None,
-            simplified_track: Vec::new(),
+            simplified_track_norm: Vec::new(),
             radius_km: 5.0,
             matches: Vec::new(),
+            match_norm: Vec::new(),
             selected: None,
             hovered: None,
             show_tiles,
@@ -110,14 +136,14 @@ impl MapView {
     }
 
     pub fn set_track(&mut self, track: Option<Arc<GpxTrack>>, cx: &mut Context<Self>) {
-        self.simplified_track = track
+        self.simplified_track_norm = track
             .as_ref()
             .map(|t| {
                 let step = (t.points.len() / MAX_RENDERED_TRACK_POINTS).max(1);
                 t.points
                     .iter()
                     .step_by(step)
-                    .map(|p| (p.lat, p.lon))
+                    .map(|p| lat_lon_to_norm(p.lat, p.lon))
                     .collect()
             })
             .unwrap_or_default();
@@ -132,6 +158,10 @@ impl MapView {
     }
 
     pub fn set_matches(&mut self, matches: Vec<MatchedCampsite>, cx: &mut Context<Self>) {
+        self.match_norm = matches
+            .iter()
+            .map(|m| lat_lon_to_norm(m.campsite.lat, m.campsite.lon))
+            .collect();
         self.matches = matches;
         self.hovered = None;
         cx.notify();
@@ -240,30 +270,36 @@ impl MapView {
         self.needs_fit = false;
     }
 
-    fn project_to_screen(&self, lat: f64, lon: f64, bounds: Bounds<Pixels>) -> Point<Pixels> {
+    fn viewport_projection(&self, bounds: Bounds<Pixels>) -> ViewportProjection {
         let scale = TILE_SIZE * 2f64.powf(self.zoom);
-        let (cx, cy) = lat_lon_to_norm(self.center_lat, self.center_lon);
-        let (px_n, py_n) = lat_lon_to_norm(lat, lon);
-        let sx = f32::from(bounds.center().x) as f64 + (px_n - cx) * scale;
-        let sy = f32::from(bounds.center().y) as f64 + (py_n - cy) * scale;
-        point(px(sx as f32), px(sy as f32))
+        let (cx_n, cy_n) = lat_lon_to_norm(self.center_lat, self.center_lon);
+        ViewportProjection {
+            center_x: f32::from(bounds.center().x) as f64,
+            center_y: f32::from(bounds.center().y) as f64,
+            cx_n,
+            cy_n,
+            scale,
+        }
     }
 
     fn screen_to_lat_lon(&self, pos: Point<Pixels>, bounds: Bounds<Pixels>) -> (f64, f64) {
-        let scale = TILE_SIZE * 2f64.powf(self.zoom);
-        let (cx, cy) = lat_lon_to_norm(self.center_lat, self.center_lon);
-        let nx = cx + (f32::from(pos.x) as f64 - f32::from(bounds.center().x) as f64) / scale;
-        let ny = cy + (f32::from(pos.y) as f64 - f32::from(bounds.center().y) as f64) / scale;
+        let proj = self.viewport_projection(bounds);
+        let nx = proj.cx_n + (f32::from(pos.x) as f64 - proj.center_x) / proj.scale;
+        let ny = proj.cy_n + (f32::from(pos.y) as f64 - proj.center_y) / proj.scale;
         norm_to_lat_lon(nx, ny)
     }
 
     fn hit_test_marker(&self, pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<usize> {
+        const MAX_DIST_SQ: f32 = 14.0 * 14.0;
+        let proj = self.viewport_projection(bounds);
         let mut best: Option<(usize, f32)> = None;
-        for (idx, m) in self.matches.iter().enumerate() {
-            let pt = self.project_to_screen(m.campsite.lat, m.campsite.lon, bounds);
-            let dist = (f32::from(pt.x - pos.x)).hypot(f32::from(pt.y - pos.y));
-            if dist <= 14.0 && best.is_none_or(|(_, d)| dist < d) {
-                best = Some((idx, dist));
+        for (idx, &(nx, ny)) in self.match_norm.iter().enumerate() {
+            let pt = proj.norm_to_screen(nx, ny);
+            let dx = f32::from(pt.x - pos.x);
+            let dy = f32::from(pt.y - pos.y);
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= MAX_DIST_SQ && best.is_none_or(|(_, d)| dist_sq < d) {
+                best = Some((idx, dist_sq));
             }
         }
         best.map(|(idx, _)| idx)
@@ -450,25 +486,34 @@ impl Render for MapView {
                 let theme = t.clone();
                 move |bounds, _, window, cx| {
                     let map = entity.read(cx);
+                    let proj = map.viewport_projection(bounds);
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         window.paint_quad(fill(bounds, theme.inset));
                         if map.show_tiles {
                             paint_tiles(map, bounds, window);
                         } else {
-                            paint_vector_grid(map, bounds, &theme, window);
+                            paint_vector_grid(map, &proj, bounds, &theme, window);
                         }
 
                         if map.show_tiles && theme.appearance == Appearance::Dark {
                             window.paint_quad(fill(bounds, theme.background.opacity(0.22)));
                         }
 
-                        if map.simplified_track.len() >= 2 {
-                            paint_corridor(map, bounds, window);
-                            paint_track_line(map, bounds, window);
+                        if map.simplified_track_norm.len() >= 2 {
+                            let track_pts: Vec<Point<Pixels>> = map
+                                .simplified_track_norm
+                                .iter()
+                                .map(|&(nx, ny)| proj.norm_to_screen(nx, ny))
+                                .collect();
+                            paint_corridor(map, &track_pts, window);
+                            paint_track_line(&track_pts, window);
+                            paint_track_endpoints(&track_pts, window);
+                        } else if let Some(&(nx, ny)) = map.simplified_track_norm.first() {
+                            let pt = proj.norm_to_screen(nx, ny);
+                            paint_track_endpoints(&[pt], window);
                         }
 
-                        paint_track_endpoints(map, bounds, window);
-                        paint_markers(map, bounds, &theme, window);
+                        paint_markers(map, &proj, bounds, &theme, window);
                     });
                 }
             },
@@ -639,6 +684,7 @@ fn paint_tiles(map: &MapView, bounds: Bounds<Pixels>, window: &mut Window) {
 
 fn paint_vector_grid(
     map: &MapView,
+    proj: &ViewportProjection,
     bounds: Bounds<Pixels>,
     theme: &crate::theme::Theme,
     window: &mut Window,
@@ -656,7 +702,7 @@ fn paint_vector_grid(
     let grid_color = theme.foreground.opacity(0.07);
     let mut lon = (lon_left / step).floor() * step;
     while lon <= lon_right {
-        let p = map.project_to_screen(map.center_lat, lon, bounds);
+        let p = proj.lat_lon_to_screen(map.center_lat, lon);
         window.paint_quad(fill(
             Bounds::new(point(p.x, bounds.top()), size(px(1.), bounds.size.height)),
             grid_color,
@@ -665,7 +711,7 @@ fn paint_vector_grid(
     }
     let mut lat = (lat_bot / step).floor() * step;
     while lat <= lat_top {
-        let p = map.project_to_screen(lat, map.center_lon, bounds);
+        let p = proj.lat_lon_to_screen(lat, map.center_lon);
         window.paint_quad(fill(
             Bounds::new(point(bounds.left(), p.y), size(bounds.size.width, px(1.))),
             grid_color,
@@ -684,59 +730,41 @@ fn build_track_path(points: &[Point<Pixels>], width: f32) -> Option<gpui::Path> 
     builder.build().ok()
 }
 
-fn projected_track(map: &MapView, bounds: Bounds<Pixels>) -> Vec<Point<Pixels>> {
-    map.simplified_track
-        .iter()
-        .map(|&(lat, lon)| map.project_to_screen(lat, lon, bounds))
-        .collect()
-}
-
-fn paint_corridor(map: &MapView, bounds: Bounds<Pixels>, window: &mut Window) {
+fn paint_corridor(map: &MapView, pts: &[Point<Pixels>], window: &mut Window) {
     let meters_per_px =
         156_543.033_92 * map.center_lat.to_radians().cos().abs().max(0.1) / 2f64.powf(map.zoom);
     let corridor_px = ((map.radius_km * 2000.0) / meters_per_px).clamp(10.0, 460.0) as f32;
-    let pts = projected_track(map, bounds);
-    if let Some(corridor) = build_track_path(&pts, corridor_px) {
+    if let Some(corridor) = build_track_path(pts, corridor_px) {
         let tint: gpui::Hsla = rgb(0xe11d48).into();
         window.paint_path(corridor, tint.opacity(0.14));
     }
 }
 
-fn paint_track_line(map: &MapView, bounds: Bounds<Pixels>, window: &mut Window) {
-    let pts = projected_track(map, bounds);
+fn paint_track_line(pts: &[Point<Pixels>], window: &mut Window) {
     let dark: gpui::Hsla = rgb(0x09090b).into();
     for (width, color) in [
         (9.0, dark.opacity(0.85)),
         (6.2, rgb(0xffffff).into()),
         (3.6, rgb(0xe11d48).into()),
     ] {
-        if let Some(path) = build_track_path(&pts, width) {
+        if let Some(path) = build_track_path(pts, width) {
             window.paint_path(path, color);
         }
     }
 }
 
-fn paint_track_endpoints(map: &MapView, bounds: Bounds<Pixels>, window: &mut Window) {
-    if let Some(&(lat, lon)) = map.simplified_track.first() {
-        paint_marker_pin(
-            map.project_to_screen(lat, lon, bounds),
-            6.0,
-            rgb(0x0ea5e9).into(),
-            window,
-        );
+fn paint_track_endpoints(pts: &[Point<Pixels>], window: &mut Window) {
+    if let Some(&first) = pts.first() {
+        paint_marker_pin(first, 6.0, rgb(0x0ea5e9).into(), window);
     }
-    if let Some(&(lat, lon)) = map.simplified_track.last() {
-        paint_marker_pin(
-            map.project_to_screen(lat, lon, bounds),
-            6.0,
-            rgb(0x111827).into(),
-            window,
-        );
+    if let Some(&last) = pts.last() {
+        paint_marker_pin(last, 6.0, rgb(0x111827).into(), window);
     }
 }
 
 fn paint_markers(
     map: &MapView,
+    proj: &ViewportProjection,
     bounds: Bounds<Pixels>,
     theme: &crate::theme::Theme,
     window: &mut Window,
@@ -745,11 +773,11 @@ fn paint_markers(
     let no_phone_fill: gpui::Hsla = rgb(0xd97706).into();
     let selected_fill: gpui::Hsla = rgb(0x2563eb).into();
 
-    for (idx, m) in map.matches.iter().enumerate() {
+    for (idx, (m, &(nx, ny))) in map.matches.iter().zip(&map.match_norm).enumerate() {
         if map.selected == Some(idx) || map.hovered == Some(idx) {
             continue;
         }
-        let pt = map.project_to_screen(m.campsite.lat, m.campsite.lon, bounds);
+        let pt = proj.norm_to_screen(nx, ny);
         if !bounds.contains(&pt) {
             continue;
         }
@@ -763,9 +791,9 @@ fn paint_markers(
 
     if let Some(idx) = map.hovered
         && map.selected != Some(idx)
-        && let Some(m) = map.matches.get(idx)
+        && let (Some(m), Some(&(nx, ny))) = (map.matches.get(idx), map.match_norm.get(idx))
     {
-        let pt = map.project_to_screen(m.campsite.lat, m.campsite.lon, bounds);
+        let pt = proj.norm_to_screen(nx, ny);
         let color = if m.campsite.has_phone() {
             phone_fill
         } else {
@@ -776,9 +804,9 @@ fn paint_markers(
     }
 
     if let Some(idx) = map.selected
-        && let Some(m) = map.matches.get(idx)
+        && let Some(&(nx, ny)) = map.match_norm.get(idx)
     {
-        let pt = map.project_to_screen(m.campsite.lat, m.campsite.lon, bounds);
+        let pt = proj.norm_to_screen(nx, ny);
         paint_circle(pt, 15.0, selected_fill.opacity(0.35), window);
         paint_marker_pin(pt, 8.0, selected_fill, window);
     }

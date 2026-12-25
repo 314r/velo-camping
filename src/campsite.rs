@@ -1,6 +1,6 @@
 use crate::gpx::{GpxTrack, Side, haversine_km};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GeoPoint {
@@ -499,19 +499,44 @@ impl Campsite {
         if terms.is_empty() {
             return true;
         }
-        let haystack = format!(
-            "{} {} {} {} {}",
-            self.name,
-            self.city.as_deref().unwrap_or(""),
-            self.postcode.as_deref().unwrap_or(""),
-            self.address.as_deref().unwrap_or(""),
-            self.phone.as_deref().unwrap_or(""),
-        )
-        .to_lowercase();
-        let haystack_norm = strip_accents(&haystack);
         terms.iter().all(|term| {
-            let t = strip_accents(term);
-            haystack.contains(term.as_str()) || haystack_norm.contains(&t)
+            let needle: std::borrow::Cow<'_, str> = if term
+                .bytes()
+                .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+            {
+                std::borrow::Cow::Borrowed(term.as_str())
+            } else {
+                std::borrow::Cow::Owned(normalize_ascii_lower(term))
+            };
+            let needle = needle.as_ref();
+            if needle.contains(' ') {
+                let combined = format!(
+                    "{} {} {} {} {}",
+                    self.name,
+                    self.city.as_deref().unwrap_or(""),
+                    self.postcode.as_deref().unwrap_or(""),
+                    self.address.as_deref().unwrap_or(""),
+                    self.phone.as_deref().unwrap_or(""),
+                );
+                return contains_folded(&combined, needle);
+            }
+            contains_folded(&self.name, needle)
+                || self
+                    .city
+                    .as_deref()
+                    .is_some_and(|s| contains_folded(s, needle))
+                || self
+                    .postcode
+                    .as_deref()
+                    .is_some_and(|s| contains_folded(s, needle))
+                || self
+                    .address
+                    .as_deref()
+                    .is_some_and(|s| contains_folded(s, needle))
+                || self
+                    .phone
+                    .as_deref()
+                    .is_some_and(|s| contains_folded(s, needle))
         })
     }
     #[cfg(test)]
@@ -565,12 +590,20 @@ pub fn is_excluded_by_text(name: &str, description: &str) -> bool {
         "residence de tourisme",
     ];
 
-    let combined = strip_accents(&format!("{name} {description}").to_lowercase());
+    let name_norm = normalize_ascii_lower(name);
+    let combined = if description.is_empty() {
+        name_norm.clone()
+    } else {
+        let mut s = String::with_capacity(name_norm.len() + 1 + description.len());
+        s.push_str(&name_norm);
+        s.push(' ');
+        push_normalized_ascii_lower(description, &mut s);
+        s
+    };
     if ALWAYS_EXCLUDED.iter().any(|kw| combined.contains(kw)) {
         return true;
     }
 
-    let name_norm = strip_accents(&name.to_lowercase());
     let mentions_camping = name_norm.contains("camping")
         || name_norm.contains("camp ")
         || name_norm.starts_with("camp")
@@ -597,7 +630,7 @@ pub fn is_campervan_only_name(name: &str, tents: Option<bool>) -> bool {
         "aire de service camping-car",
         "aires de camping-car",
     ];
-    let norm = strip_accents(&name.to_lowercase());
+    let norm = normalize_ascii_lower(name);
     let looks_like_aire = AIRE_CONTAINS.iter().any(|kw| norm.contains(kw))
         || norm.starts_with("aire cc ")
         || norm.starts_with("aire c-car");
@@ -678,46 +711,79 @@ pub fn normalize_website(raw: &str) -> Option<String> {
     }
 }
 
-pub fn deduplicate_and_merge(mut items: Vec<Campsite>) -> Vec<Campsite> {
-    items.sort_by(|a, b| {
-        richness_score(b)
-            .cmp(&richness_score(a))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+pub fn deduplicate_and_merge(items: Vec<Campsite>) -> Vec<Campsite> {
+    const CELL_DEG: f64 = 0.005;
+    let cell = |lat: f64, lon: f64| -> (i32, i32) {
+        (
+            (lat / CELL_DEG).floor() as i32,
+            (lon / CELL_DEG).floor() as i32,
+        )
+    };
 
-    let mut kept: Vec<Campsite> = Vec::with_capacity(items.len());
-    let mut kept_tokens: Vec<HashSet<String>> = Vec::with_capacity(items.len());
+    let mut scored: Vec<(u8, Campsite)> =
+        items.into_iter().map(|c| (richness_score(&c), c)).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
 
-    for item in items {
-        let tokens = significant_tokens(&item.name);
+    let count = scored.len();
+    let mut kept: Vec<Campsite> = Vec::with_capacity(count);
+    let mut kept_tokens: Vec<Option<HashSet<String>>> = Vec::with_capacity(count);
+    let mut head: HashMap<(i32, i32), u32> = HashMap::with_capacity(count);
+    let mut next: Vec<u32> = Vec::with_capacity(count);
+
+    for (_, item) in scored {
+        let (gx, gy) = cell(item.lat, item.lon);
+        let mut item_tokens: Option<HashSet<String>> = None;
         let mut merged_into = None;
 
-        for (idx, existing) in kept.iter().enumerate() {
-            if (existing.lat - item.lat).abs() > 0.0035 || (existing.lon - item.lon).abs() > 0.005 {
-                continue;
-            }
-            let dist_km = haversine_km(existing.lat, existing.lon, item.lat, item.lon);
-            if dist_km > 0.30 {
-                continue;
-            }
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                let mut cur = head.get(&(gx + dx, gy + dy)).copied().unwrap_or(u32::MAX);
+                while cur != u32::MAX {
+                    let idx = cur as usize;
+                    cur = next[idx];
+                    let existing = &kept[idx];
+                    if (existing.lat - item.lat).abs() > 0.0035
+                        || (existing.lon - item.lon).abs() > 0.005
+                    {
+                        continue;
+                    }
+                    let dist_km = haversine_km(existing.lat, existing.lon, item.lat, item.lon);
+                    if dist_km > 0.30 {
+                        continue;
+                    }
 
-            let same_phone = existing.phone.is_some() && existing.phone == item.phone;
-            let name_match = names_match(&existing.name, &item.name, &kept_tokens[idx], &tokens);
-            let unnamed_overlap =
-                dist_km <= 0.10 && (is_unnamed(&existing.name) || is_unnamed(&item.name));
-
-            if same_phone || (dist_km <= 0.25 && name_match) || unnamed_overlap {
-                merged_into = Some(idx);
-                break;
+                    let same_phone = existing.phone.is_some() && existing.phone == item.phone;
+                    let unnamed_overlap =
+                        dist_km <= 0.10 && (is_unnamed(&existing.name) || is_unnamed(&item.name));
+                    let matched = same_phone
+                        || unnamed_overlap
+                        || (dist_km <= 0.25 && {
+                            let existing_tok = kept_tokens[idx]
+                                .get_or_insert_with(|| significant_tokens(&existing.name));
+                            let item_tok =
+                                item_tokens.get_or_insert_with(|| significant_tokens(&item.name));
+                            names_match(&existing.name, &item.name, existing_tok, item_tok)
+                        });
+                    if matched {
+                        merged_into = Some(idx);
+                        break 'search;
+                    }
+                }
             }
         }
 
         if let Some(idx) = merged_into {
+            let prev_name_unnamed = is_unnamed(&kept[idx].name);
             merge_into(&mut kept[idx], item);
-            kept_tokens[idx] = significant_tokens(&kept[idx].name);
+            if prev_name_unnamed {
+                kept_tokens[idx] = None;
+            }
         } else {
-            kept_tokens.push(tokens);
+            let idx = kept.len() as u32;
+            kept_tokens.push(item_tokens);
             kept.push(item);
+            let prev = head.insert((gx, gy), idx).unwrap_or(u32::MAX);
+            next.push(prev);
         }
     }
 
@@ -774,8 +840,11 @@ fn merge_into(dst: &mut Campsite, src: Campsite) {
 }
 
 fn is_unnamed(name: &str) -> bool {
-    let n = name.trim().to_lowercase();
-    n.is_empty() || n == "camping" || n == "unnamed campsite" || n == "camping sans nom"
+    let t = name.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("camping")
+        || t.eq_ignore_ascii_case("unnamed campsite")
+        || t.eq_ignore_ascii_case("camping sans nom")
 }
 
 fn significant_tokens(name: &str) -> HashSet<String> {
@@ -808,7 +877,7 @@ fn significant_tokens(name: &str) -> HashSet<String> {
         "yelloh",
         "village",
     ];
-    strip_accents(&name.to_lowercase())
+    normalize_ascii_lower(name)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() >= 2 && !STOP.contains(w))
         .map(str::to_owned)
@@ -816,8 +885,8 @@ fn significant_tokens(name: &str) -> HashSet<String> {
 }
 
 fn names_match(a: &str, b: &str, ta: &HashSet<String>, tb: &HashSet<String>) -> bool {
-    let na = strip_accents(&a.to_lowercase());
-    let nb = strip_accents(&b.to_lowercase());
+    let na = normalize_ascii_lower(a);
+    let nb = normalize_ascii_lower(b);
     if na == nb || na.contains(&nb) || nb.contains(&na) {
         return true;
     }
@@ -868,21 +937,126 @@ pub fn match_campsites_to_track(
 }
 
 pub fn strip_accents(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'ç' => 'c',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ñ' => 'n',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            'ý' | 'ÿ' => 'y',
-            'œ' => 'o',
-            'æ' => 'a',
-            other => other,
-        })
-        .collect()
+    if s.is_ascii() {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(fold_char(c));
+    }
+    out
+}
+
+pub fn normalize_ascii_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_normalized_ascii_lower(s, &mut out);
+    out
+}
+
+fn push_normalized_ascii_lower(s: &str, out: &mut String) {
+    if s.is_ascii() {
+        for b in s.bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+        return;
+    }
+    for c in s.chars() {
+        for lc in c.to_lowercase() {
+            out.push(fold_char(lc));
+        }
+    }
+}
+
+#[inline]
+fn fold_char(c: char) -> char {
+    match c {
+        'A'..='Z' => c.to_ascii_lowercase(),
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'a',
+        'ç' | 'Ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
+        'ñ' | 'Ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u',
+        'ý' | 'ÿ' | 'Ý' => 'y',
+        'œ' | 'Œ' => 'o',
+        'æ' | 'Æ' => 'a',
+        other => other,
+    }
+}
+
+fn contains_folded(haystack: &str, needle_folded: &str) -> bool {
+    let nb = needle_folded.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if haystack.is_ascii() && needle_folded.is_ascii() {
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let first_upper = first.to_ascii_uppercase();
+        let last = hb.len() - nb.len();
+        let mut i = 0;
+        while i <= last {
+            let b = hb[i];
+            if (b == first || b == first_upper)
+                && hb[i + 1..i + nb.len()]
+                    .iter()
+                    .zip(&nb[1..])
+                    .all(|(&a, &n)| a.to_ascii_lowercase() == n)
+            {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    let mut needle_chars = needle_folded.chars();
+    let Some(first_n) = needle_chars.next() else {
+        return true;
+    };
+    let rest_n: &str = needle_chars.as_str();
+    let first_ascii = first_n.is_ascii().then_some(first_n as u8);
+    let first_ascii_upper = first_ascii.map(|b| b.to_ascii_uppercase());
+
+    let mut i = 0;
+    while i < hb.len() {
+        let b = hb[i];
+        let (ch_folded, next_i) = if b < 0x80 {
+            if let (Some(fa), Some(fu)) = (first_ascii, first_ascii_upper)
+                && b != fa
+                && b != fu
+            {
+                i += 1;
+                continue;
+            }
+            (b.to_ascii_lowercase() as char, i + 1)
+        } else {
+            let ch = haystack[i..].chars().next().unwrap();
+            (fold_char(ch), i + ch.len_utf8())
+        };
+        if ch_folded == first_n {
+            let mut h_iter = haystack[next_i..].chars();
+            let mut matched = true;
+            for nc in rest_n.chars() {
+                match h_iter.next() {
+                    Some(hc) if fold_char(hc) == nc => {}
+                    _ => {
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        i = next_i;
+    }
+    false
 }
 
 #[cfg(test)]

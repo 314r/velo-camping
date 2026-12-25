@@ -36,10 +36,6 @@ impl BBox {
     }
 
     pub fn contains_padded(&self, lat: f64, lon: f64, pad_km: f64) -> bool {
-        let dlat = pad_km / KM_PER_DEG_LAT;
-        if lat < self.min_lat - dlat || lat > self.max_lat + dlat {
-            return false;
-        }
         let cos_lat = self
             .min_lat
             .abs()
@@ -48,6 +44,15 @@ impl BBox {
             .to_radians()
             .cos()
             .max(0.01);
+        self.contains_padded_with_cos(lat, lon, pad_km, cos_lat)
+    }
+
+    #[inline]
+    fn contains_padded_with_cos(&self, lat: f64, lon: f64, pad_km: f64, cos_lat: f64) -> bool {
+        let dlat = pad_km / KM_PER_DEG_LAT;
+        if lat < self.min_lat - dlat || lat > self.max_lat + dlat {
+            return false;
+        }
         let dlon = pad_km / (KM_PER_DEG_LAT * cos_lat);
         lon >= self.min_lon - dlon && lon <= self.max_lon + dlon
     }
@@ -71,6 +76,7 @@ struct SegmentChunk {
     start_idx: usize,
     end_idx: usize,
     bbox: BBox,
+    cos_lat: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -296,10 +302,19 @@ fn build_chunks(points: &[TrackPoint]) -> Vec<SegmentChunk> {
         for p in &points[start + 1..=end] {
             bbox.extend(p.lat, p.lon);
         }
+        let cos_lat = bbox
+            .min_lat
+            .abs()
+            .max(bbox.max_lat.abs())
+            .min(89.0)
+            .to_radians()
+            .cos()
+            .max(0.01);
         chunks.push(SegmentChunk {
             start_idx: start,
             end_idx: end,
             bbox,
+            cos_lat,
         });
         if end == points.len() - 1 {
             break;
@@ -351,10 +366,21 @@ impl GpxTrack {
             });
         }
 
-        let mut best: Option<RouteMatch> = None;
+        let max_sq = max_radius_km * max_radius_km;
+        let query_cos = lat.to_radians().cos().max(0.01);
+        let scale_x = KM_PER_DEG_LAT * query_cos;
+        let scale_y = KM_PER_DEG_LAT;
+        let px = lon * scale_x;
+        let py = lat * scale_y;
+
+        let mut best_sq = max_sq;
+        let mut best_hit: Option<(TrackPoint, TrackPoint, f64, f64, f64)> = None;
 
         for chunk in &self.chunks {
-            if !chunk.bbox.contains_padded(lat, lon, max_radius_km) {
+            if !chunk
+                .bbox
+                .contains_padded_with_cos(lat, lon, max_radius_km, chunk.cos_lat)
+            {
                 continue;
             }
             for i in chunk.start_idx..chunk.end_idx {
@@ -363,16 +389,43 @@ impl GpxTrack {
                 if a.segment != b.segment {
                     continue;
                 }
-                let candidate = project_onto_segment(lat, lon, a, b);
-                if candidate.detour_km <= max_radius_km
-                    && best.is_none_or(|prev| candidate.detour_km < prev.detour_km)
-                {
-                    best = Some(candidate);
+                let ax = a.lon * scale_x;
+                let ay = a.lat * scale_y;
+                let abx = b.lon * scale_x - ax;
+                let aby = b.lat * scale_y - ay;
+                let apx = px - ax;
+                let apy = py - ay;
+                let ab_len_sq = abx * abx + aby * aby;
+                let t = if ab_len_sq <= 1e-12 {
+                    0.0
+                } else {
+                    ((apx * abx + apy * aby) / ab_len_sq).clamp(0.0, 1.0)
+                };
+                let dx = px - (ax + t * abx);
+                let dy = py - (ay + t * aby);
+                let detour_sq = dx * dx + dy * dy;
+                if detour_sq <= best_sq && (best_hit.is_none() || detour_sq < best_sq) {
+                    best_sq = detour_sq;
+                    best_hit = Some((a, b, t, ab_len_sq, abx * apy - aby * apx));
                 }
             }
         }
 
-        best
+        let (a, b, t, ab_len_sq, cross) = best_hit?;
+        let detour_km = best_sq.sqrt();
+        let route_km = a.cumulative_km + t * (b.cumulative_km - a.cumulative_km);
+        let side = if detour_km < 0.05 || ab_len_sq <= 1e-12 {
+            Side::OnRoute
+        } else if cross > 0.0 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        Some(RouteMatch {
+            route_km,
+            detour_km,
+            side,
+        })
     }
 
     pub fn simplified_chunks(
@@ -425,77 +478,11 @@ pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     EARTH_RADIUS_KM * c
 }
 
-fn project_onto_segment(lat: f64, lon: f64, a: TrackPoint, b: TrackPoint) -> RouteMatch {
-    let mid_lat = 0.5 * (a.lat + b.lat);
-    let cos_lat = mid_lat.to_radians().cos().max(0.01);
-    let scale_x = KM_PER_DEG_LAT * cos_lat;
-    let scale_y = KM_PER_DEG_LAT;
-
-    let ax = a.lon * scale_x;
-    let ay = a.lat * scale_y;
-    let bx = b.lon * scale_x;
-    let by = b.lat * scale_y;
-    let px = lon * scale_x;
-    let py = lat * scale_y;
-
-    let abx = bx - ax;
-    let aby = by - ay;
-    let apx = px - ax;
-    let apy = py - ay;
-
-    let ab_len_sq = abx * abx + aby * aby;
-    let t = if ab_len_sq <= 1e-12 {
-        0.0
-    } else {
-        ((apx * abx + apy * aby) / ab_len_sq).clamp(0.0, 1.0)
-    };
-
-    let qx = ax + t * abx;
-    let qy = ay + t * aby;
-    let detour_km = (px - qx).hypot(py - qy);
-    let route_km = a.cumulative_km + t * (b.cumulative_km - a.cumulative_km);
-
-    let side = if detour_km < 0.05 || ab_len_sq <= 1e-12 {
-        Side::OnRoute
-    } else {
-        let cross = abx * apy - aby * apx;
-        if cross > 0.0 { Side::Left } else { Side::Right }
-    };
-
-    RouteMatch {
-        route_km,
-        detour_km,
-        side,
-    }
-}
-
-fn perpendicular_distance_km(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let mid_lat = 0.5 * (a.0 + b.0);
-    let scale_x = KM_PER_DEG_LAT * mid_lat.to_radians().cos().max(0.01);
-    let scale_y = KM_PER_DEG_LAT;
-
-    let ax = a.1 * scale_x;
-    let ay = a.0 * scale_y;
-    let bx = b.1 * scale_x;
-    let by = b.0 * scale_y;
-    let px = p.1 * scale_x;
-    let py = p.0 * scale_y;
-
-    let abx = bx - ax;
-    let aby = by - ay;
-    let ab_len_sq = abx * abx + aby * aby;
-    let t = if ab_len_sq <= 1e-12 {
-        0.0
-    } else {
-        (((px - ax) * abx + (py - ay) * aby) / ab_len_sq).clamp(0.0, 1.0)
-    };
-    (px - (ax + t * abx)).hypot(py - (ay + t * aby))
-}
-
 fn douglas_peucker(points: &[(f64, f64)], tolerance_km: f64) -> Vec<(f64, f64)> {
     if points.len() <= 2 {
         return points.to_vec();
     }
+    let tol_sq = tolerance_km * tolerance_km;
     let mut keep = vec![false; points.len()];
     keep[0] = true;
     keep[points.len() - 1] = true;
@@ -505,17 +492,37 @@ fn douglas_peucker(points: &[(f64, f64)], tolerance_km: f64) -> Vec<(f64, f64)> 
         if end <= start + 1 {
             continue;
         }
-        let mut max_dist = 0.0;
+        let a = points[start];
+        let b = points[end];
+        let mid_lat = 0.5 * (a.0 + b.0);
+        let scale_x = KM_PER_DEG_LAT * mid_lat.to_radians().cos().max(0.01);
+        let scale_y = KM_PER_DEG_LAT;
+        let ax = a.1 * scale_x;
+        let ay = a.0 * scale_y;
+        let abx = b.1 * scale_x - ax;
+        let aby = b.0 * scale_y - ay;
+        let ab_len_sq = abx * abx + aby * aby;
+
+        let mut max_dist_sq = 0.0;
         let mut max_idx = None;
-        for (i, &pt) in points.iter().enumerate().take(end).skip(start + 1) {
-            let d = perpendicular_distance_km(pt, points[start], points[end]);
-            if d > max_dist {
-                max_dist = d;
+        for (i, &(lat, lon)) in points.iter().enumerate().take(end).skip(start + 1) {
+            let px = lon * scale_x;
+            let py = lat * scale_y;
+            let t = if ab_len_sq <= 1e-12 {
+                0.0
+            } else {
+                (((px - ax) * abx + (py - ay) * aby) / ab_len_sq).clamp(0.0, 1.0)
+            };
+            let dx = px - (ax + t * abx);
+            let dy = py - (ay + t * aby);
+            let d_sq = dx * dx + dy * dy;
+            if d_sq > max_dist_sq {
+                max_dist_sq = d_sq;
                 max_idx = Some(i);
             }
         }
         if let Some(idx) = max_idx
-            && max_dist > tolerance_km
+            && max_dist_sq > tol_sq
         {
             keep[idx] = true;
             stack.push((start, idx));

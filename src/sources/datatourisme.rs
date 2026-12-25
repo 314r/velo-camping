@@ -191,48 +191,104 @@ pub fn parse_graph_stream<R: Read>(
     let mut last_report = Instant::now();
 
     let mut process_slice = |slice: &[u8], campsites: &mut Vec<Campsite>| -> bool {
-        for &b in slice {
+        let len = slice.len();
+        let mut i = 0usize;
+        let mut span_start: Option<usize> = (depth > 0).then_some(0);
+
+        while i < len {
             if depth == 0 {
-                if b == b'{' {
-                    obj_buf.clear();
-                    obj_buf.push(b);
-                    depth = 1;
-                    in_string = false;
+                let mut found = false;
+                while i < len {
+                    let b = slice[i];
+                    if b == b'{' {
+                        obj_buf.clear();
+                        depth = 1;
+                        in_string = false;
+                        escaped = false;
+                        span_start = Some(i);
+                        i += 1;
+                        found = true;
+                        break;
+                    } else if b == b']' {
+                        return true;
+                    }
+                    i += 1;
+                }
+                if !found {
+                    break;
+                }
+            }
+
+            if in_string {
+                if escaped {
                     escaped = false;
-                } else if b == b']' {
-                    return true;
+                    i += 1;
+                }
+                while let Some(rel) = slice[i..].iter().position(|&b| b == b'"' || b == b'\\') {
+                    i += rel;
+                    let b = slice[i];
+                    i += 1;
+                    if b == b'"' {
+                        in_string = false;
+                        break;
+                    }
+                    if i < len {
+                        i += 1;
+                    } else {
+                        escaped = true;
+                    }
+                }
+                if in_string {
+                    i = len;
                 }
                 continue;
             }
 
-            obj_buf.push(b);
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-            } else {
+            while let Some(rel) = slice[i..]
+                .iter()
+                .position(|&b| b == b'"' || b == b'{' || b == b'}')
+            {
+                i += rel;
+                let b = slice[i];
+                i += 1;
                 match b {
-                    b'"' => in_string = true,
+                    b'"' => {
+                        in_string = true;
+                        break;
+                    }
                     b'{' => depth += 1,
                     b'}' => {
                         depth -= 1;
                         if depth == 0 {
-                            if contains_camping_hint(&obj_buf)
-                                && let Ok(val) = serde_json::from_slice::<Value>(&obj_buf)
+                            let start = span_start.take().unwrap_or(0);
+                            let obj_bytes: &[u8] = if obj_buf.is_empty() {
+                                &slice[start..i]
+                            } else {
+                                obj_buf.extend_from_slice(&slice[start..i]);
+                                &obj_buf
+                            };
+                            if contains_camping_hint(obj_bytes)
+                                && let Ok(val) = serde_json::from_slice::<Value>(obj_bytes)
                                 && let Some(camp) = parse_datatourisme_object(&val)
                             {
                                 campsites.push(camp);
                             }
                             obj_buf.clear();
+                            break;
                         }
                     }
                     _ => {}
                 }
             }
+            if !in_string && depth > 0 {
+                i = len;
+            }
+        }
+
+        if depth > 0
+            && let Some(start) = span_start
+        {
+            obj_buf.extend_from_slice(&slice[start..len]);
         }
         false
     };
@@ -267,10 +323,20 @@ fn contains_camping_hint(bytes: &[u8]) -> bool {
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
+    let (&first, rest) = needle.split_first()?;
+    if needle.len() > haystack.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let last = haystack.len() - needle.len();
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..=last].iter().position(|&b| b == first) {
+        let idx = pos + rel;
+        if haystack[idx + 1..idx + needle.len()] == *rest {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
 }
 
 fn jsonld_nodes(val: &Value) -> &[Value] {

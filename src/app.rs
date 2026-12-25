@@ -2,7 +2,7 @@ use crate::{
     assets::{IconName, icon},
     campsite::{
         Campsite, MatchedCampsite, MonthDay, OpenStatus, StarFilter, match_campsites_to_track,
-        month_full, month_short, parse_user_day_month,
+        month_full, month_short, normalize_ascii_lower, parse_user_day_month,
     },
     checked::{RadiusKm, TextPercent},
     config::{Config, ExportFormat, ThemeMode},
@@ -207,7 +207,7 @@ enum OpenMenu {
 pub struct CampingApp {
     config: Config,
     track: Option<Arc<GpxTrack>>,
-    all_matches: Vec<MatchedCampsite>,
+    all_matches: Arc<Vec<MatchedCampsite>>,
     selected_id: Option<String>,
     only_with_phone: bool,
     only_municipal: bool,
@@ -301,7 +301,7 @@ impl CampingApp {
         let mut this = Self {
             config,
             track: None,
-            all_matches: Vec::new(),
+            all_matches: Arc::new(Vec::new()),
             selected_id: None,
             only_with_phone: false,
             only_municipal: false,
@@ -611,12 +611,12 @@ impl CampingApp {
             let (ticket, _) = self.query.start_query(params, false);
             self.query.finish_query(&ticket);
         }
-        self.all_matches = match_campsites_to_track(
+        self.all_matches = Arc::new(match_campsites_to_track(
             candidates,
             &track,
             self.config.radius.get(),
             self.config.exclude_campervan_only,
-        );
+        ));
         self.selected_id = self.all_matches.first().map(|m| m.campsite.id.clone());
         self.map
             .update(cx, |map, cx| map.set_track(Some(track), cx));
@@ -647,7 +647,7 @@ impl CampingApp {
         };
         self.problem = None;
         if clear_stale {
-            self.all_matches.clear();
+            self.all_matches = Arc::new(Vec::new());
             self.selected_id = None;
             self.sync_map_matches(cx);
         }
@@ -660,7 +660,7 @@ impl CampingApp {
         if !dt.is_empty() && track.bbox.overlaps_france() && self.all_matches.is_empty() {
             let preview = match_campsites_to_track((*dt).clone(), &track, radius.get(), exclude_cc);
             if !preview.is_empty() {
-                self.all_matches = preview;
+                self.all_matches = Arc::new(preview);
                 self.sync_map_matches(cx);
             }
         }
@@ -689,7 +689,7 @@ impl CampingApp {
                             if !app.query.finish_query(&ticket) {
                                 return;
                             }
-                            app.all_matches = res.matches;
+                            app.all_matches = Arc::new(res.matches);
                             if app.selected_id.as_ref().is_none_or(|id| {
                                 !app.all_matches.iter().any(|m| &m.campsite.id == id)
                             }) {
@@ -768,47 +768,53 @@ impl CampingApp {
     }
 
     fn search_terms(&self, cx: &App) -> Vec<String> {
-        self.search_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_lowercase()
+        normalize_ascii_lower(self.search_input.read(cx).text().trim())
             .split_whitespace()
             .map(str::to_owned)
             .collect()
     }
 
-    fn date_status_counts(&self, cx: &App) -> (usize, usize) {
-        if !self.opening_filter.is_active() {
-            return (0, 0);
-        }
+    fn filtered_snapshot(&self, cx: &App) -> (Vec<usize>, usize, usize) {
         let terms = self.search_terms(cx);
+        let date_active = self.opening_filter.is_active();
+        let mut visible = Vec::with_capacity(self.all_matches.len());
         let mut closed = 0;
         let mut unknown = 0;
-        for m in &self.all_matches {
+        for (idx, m) in self.all_matches.iter().enumerate() {
             if !self.matches_non_date_filters(&m.campsite, &terms) {
                 continue;
             }
             match self.opening_filter.status(&m.campsite) {
-                OpenStatus::Closed => closed += 1,
-                OpenStatus::Unknown => unknown += 1,
-                OpenStatus::Open => {}
+                OpenStatus::Open => visible.push(idx),
+                OpenStatus::Closed => {
+                    if date_active {
+                        closed += 1;
+                    }
+                }
+                OpenStatus::Unknown => {
+                    if date_active {
+                        unknown += 1;
+                    }
+                    if self.include_unknown_dates {
+                        visible.push(idx);
+                    }
+                }
             }
         }
+        (visible, closed, unknown)
+    }
+
+    #[cfg(test)]
+    fn date_status_counts(&self, cx: &App) -> (usize, usize) {
+        let (_, closed, unknown) = self.filtered_snapshot(cx);
         (closed, unknown)
     }
 
     fn visible_matches(&self, cx: &App) -> Vec<MatchedCampsite> {
-        let terms = self.search_terms(cx);
-        self.all_matches
-            .iter()
-            .filter(|m| self.matches_non_date_filters(&m.campsite, &terms))
-            .filter(|m| match self.opening_filter.status(&m.campsite) {
-                OpenStatus::Open => true,
-                OpenStatus::Closed => false,
-                OpenStatus::Unknown => self.include_unknown_dates,
-            })
-            .cloned()
+        let (indices, _, _) = self.filtered_snapshot(cx);
+        indices
+            .into_iter()
+            .map(|i| self.all_matches[i].clone())
             .collect()
     }
 
@@ -828,8 +834,11 @@ impl CampingApp {
 
     fn select_by_id(&mut self, id: String, pan_map: bool, cx: &mut Context<Self>) {
         self.selected_id = Some(id.clone());
-        let visible = self.visible_matches(cx);
-        if let Some(idx) = visible.iter().position(|m| m.campsite.id == id) {
+        let (visible, _, _) = self.filtered_snapshot(cx);
+        if let Some(idx) = visible
+            .iter()
+            .position(|&i| self.all_matches[i].campsite.id == id)
+        {
             self.list_scroll
                 .scroll_to_item(idx, ScrollStrategy::Nearest);
             self.map
@@ -839,34 +848,37 @@ impl CampingApp {
     }
 
     fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let visible = self.visible_matches(cx);
+        let (visible, _, _) = self.filtered_snapshot(cx);
         if visible.is_empty() {
             return;
         }
-        let current = self
-            .selected_id
-            .as_ref()
-            .and_then(|id| visible.iter().position(|m| &m.campsite.id == id));
+        let current = self.selected_id.as_ref().and_then(|id| {
+            visible
+                .iter()
+                .position(|&i| &self.all_matches[i].campsite.id == id)
+        });
         let next = match current {
             Some(i) => (i as isize + delta).clamp(0, visible.len() as isize - 1) as usize,
             None => 0,
         };
-        let id = visible[next].campsite.id.clone();
+        let id = self.all_matches[visible[next]].campsite.id.clone();
         self.select_by_id(id, true, cx);
     }
 
-    fn selected_match(&self, cx: &App) -> Option<MatchedCampsite> {
-        let id = self.selected_id.as_ref()?;
-        self.visible_matches(cx)
-            .into_iter()
-            .find(|m| &m.campsite.id == id)
-    }
-
     fn copy_selected_phone(&mut self, cx: &mut Context<Self>) {
-        let Some(selected) = self.selected_match(cx) else {
+        let Some(id) = self.selected_id.as_deref() else {
             return;
         };
-        match selected.campsite.phone {
+        let (visible, _, _) = self.filtered_snapshot(cx);
+        let Some(phone) = visible
+            .iter()
+            .map(|&i| &self.all_matches[i].campsite)
+            .find(|c| c.id == id)
+            .map(|c| c.phone.clone())
+        else {
+            return;
+        };
+        match phone {
             Some(phone) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(phone.clone()));
                 self.say(format!("Copied {phone}"), cx);
@@ -1217,12 +1229,13 @@ impl CampingApp {
 
     fn filter_bar(
         &mut self,
+        closed_count: usize,
+        unknown_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
         let any_active = self.has_active_filters(cx);
-        let (closed_count, unknown_count) = self.date_status_counts(cx);
         let date_raw = self.date_input.read(cx).text().trim().to_owned();
         let invalid_date = !date_raw.is_empty() && parse_user_day_month(&date_raw).is_none();
 
@@ -1403,7 +1416,7 @@ impl CampingApp {
 
     fn left_pane(
         &mut self,
-        visible: Rc<Vec<MatchedCampsite>>,
+        visible: Rc<Vec<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1450,12 +1463,14 @@ impl CampingApp {
                 .into_any_element()
         } else {
             let visible_for_list = visible.clone();
+            let all_matches = self.all_matches.clone();
             let list = uniform_list("campsite-rows", count, move |range, _, cx| {
                 let theme = cx.theme().clone();
                 let corners = cx.corners();
                 range
                     .filter_map(|idx| {
-                        let m = visible_for_list.get(idx)?;
+                        let &match_idx = visible_for_list.get(idx)?;
+                        let m = all_matches.get(match_idx)?;
                         let c = &m.campsite;
                         let is_selected = selected_id.as_deref() == Some(c.id.as_str());
                         let id_for_click = c.id.clone();
@@ -1635,11 +1650,17 @@ impl CampingApp {
             .child(div().flex_1().min_h_0().child(list_body))
     }
 
-    fn detail_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn detail_panel(&self, visible: &[usize], cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
         let corners = cx.corners();
 
-        let Some(selected) = self.selected_match(cx) else {
+        let selected = self.selected_id.as_deref().and_then(|id| {
+            visible
+                .iter()
+                .map(|&i| &self.all_matches[i])
+                .find(|m| m.campsite.id == id)
+        });
+        let Some(selected) = selected else {
             return div()
                 .flex_shrink_0()
                 .h(rems(10.5))
@@ -1653,8 +1674,9 @@ impl CampingApp {
                 .child("Select a campsite from the list or map to see its phone and details.");
         };
 
-        let c = selected.campsite;
+        let c = &selected.campsite;
         let phone = c.phone.clone();
+        let email = c.email.clone();
         let website = c.website.clone();
         let osm_url = c.osm_url.clone().unwrap_or_else(|| {
             format!(
@@ -1810,7 +1832,7 @@ impl CampingApp {
                             .when_some(address_line, |col, addr| {
                                 col.child(div().truncate().child(addr))
                             })
-                            .when_some(c.email, |col, email| {
+                            .when_some(email, |col, email| {
                                 col.child(div().truncate().child(format!("Email: {email}")))
                             })
                             .when_some(opening_summary, |col, hours| {
@@ -1916,13 +1938,12 @@ impl CampingApp {
             )
     }
 
-    fn footer(
-        &self,
-        visible: &[MatchedCampsite],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn footer(&self, visible: &[usize], cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
-        let with_phone = visible.iter().filter(|m| m.campsite.has_phone()).count();
+        let with_phone = visible
+            .iter()
+            .filter(|&&i| self.all_matches[i].campsite.has_phone())
+            .count();
         let stats = if self.track.is_some() {
             if self.query.is_loading() {
                 "Querying OpenStreetMap…".to_owned()
@@ -2047,9 +2068,13 @@ impl Render for CampingApp {
                 .place_buttons(rems(BAR_HEIGHT).to_pixels(px(rem)), window);
         }
 
-        let visible = Rc::new(self.visible_matches(cx));
+        let (visible_indices, closed_count, unknown_count) = self.filtered_snapshot(cx);
+        let visible = Rc::new(visible_indices);
         let top = self.top_bar(visible.len(), window, cx);
-        let filters = self.track.is_some().then(|| self.filter_bar(window, cx));
+        let filters = self
+            .track
+            .is_some()
+            .then(|| self.filter_bar(closed_count, unknown_count, window, cx));
         let footer = self.footer(&visible, cx);
 
         let problem_banner = self.problem.clone().map(|msg| {
@@ -2089,7 +2114,7 @@ impl Render for CampingApp {
 
         let workspace = if self.track.is_some() {
             let left = self.left_pane(visible.clone(), window, cx);
-            let detail = self.detail_panel(cx);
+            let detail = self.detail_panel(&visible, cx);
             let right = div()
                 .flex()
                 .flex_col()

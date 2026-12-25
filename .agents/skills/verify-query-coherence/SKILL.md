@@ -12,7 +12,7 @@ This skill checks that corridor queries and background DATAtourisme syncs in `ca
 - **Model:** `verify/QueryCoherence.tla`
 - **Runner:** `verify/check`
 - **Covered code:** `src/query.rs` (`QueryTracker`) and `src/app.rs` (`new`, `is_datatourisme_syncing`, `start_datatourisme_sync`, `open_gpx_path`, `current_query_params`, `run_corridor_query`, `spawn_query_task`, `set_radius`, `set_exclude_campervan_only`). Exact function fingerprints live in `verify/README.md`.
-- **Last confirmed sync commit:** `a0d39da` (update this SHA only after confirming the model describes the code at the new commit and running `verify/check --confirm`).
+- **Last confirmed sync commit:** `d0b3099` (update this SHA only after confirming the model describes the code at the new commit and running `verify/check --confirm`).
 
 ## When to run
 

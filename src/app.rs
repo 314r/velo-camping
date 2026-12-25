@@ -12,6 +12,7 @@ use crate::{
     look::MAC,
     macos,
     map::{MapEvent, MapView},
+    query::{QueryParams, QueryTicket, QueryTracker},
     settings::{self, SettingsWindow},
     shortcuts::{self, primary},
     sources::{
@@ -148,7 +149,10 @@ enum OpeningFilter {
     Today,
     YearRound,
     Month(u8),
-    DayMonth { month: u8, day: u8 },
+    DayMonth {
+        month: u8,
+        day: u8,
+    },
 }
 
 impl OpeningFilter {
@@ -229,8 +233,7 @@ pub struct CampingApp {
     search_input: Entity<SearchInputState>,
     radius_menu_open: bool,
     export_menu_open: bool,
-    loading_track: bool,
-    query_generation: u64,
+    query: QueryTracker,
     query_task: Option<Task<()>>,
     datatourisme_campsites: Arc<Vec<Campsite>>,
     datatourisme_state: DataTourismeState,
@@ -271,6 +274,7 @@ impl CampingApp {
 
         // Load existing DATAtourisme cache immediately if available.
         let cached_dt = DataTourismeCache::load(&config.datatourisme_cache_path());
+        let has_initial_dt = cached_dt.is_some();
         let needs_dt_sync = match &cached_dt {
             Some(cache) => cache.is_stale(),
             None => true,
@@ -326,8 +330,7 @@ impl CampingApp {
             search_input,
             radius_menu_open: false,
             export_menu_open: false,
-            loading_track: false,
-            query_generation: 0,
+            query: QueryTracker::new(has_initial_dt),
             query_task: None,
             datatourisme_campsites: dt_campsites,
             datatourisme_state: dt_state,
@@ -368,7 +371,7 @@ impl CampingApp {
     }
 
     pub fn is_datatourisme_syncing(&self) -> bool {
-        matches!(self.datatourisme_state, DataTourismeState::Syncing(_))
+        self.query.is_dt_syncing()
     }
 
     pub fn datatourisme_status_summary(&self) -> String {
@@ -398,7 +401,7 @@ impl CampingApp {
     }
 
     pub fn start_datatourisme_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if self.is_datatourisme_syncing() {
+        if !self.query.start_dt_sync() {
             return;
         }
         let dest = self.config.datatourisme_cache_path();
@@ -450,13 +453,16 @@ impl CampingApp {
                         let age = cache.age_label();
                         app.datatourisme_campsites = Arc::new(cache.campsites);
                         app.datatourisme_state = DataTourismeState::Ready { count, age };
-                        app.say(format!("Synced {count} French campsites from DATAtourisme"), cx);
-                        // Automatically re-merge active GPX track with freshly synced phone data!
-                        if app.track.is_some() {
-                            app.run_corridor_query(false, cx);
+                        app.say(
+                            format!("Synced {count} French campsites from DATAtourisme"),
+                            cx,
+                        );
+                        if let Some((ticket, clear_stale)) = app.query.finish_dt_sync() {
+                            app.spawn_query_task(ticket, clear_stale, cx);
                         }
                     }
                     Err(err) => {
+                        app.query.fail_dt_sync();
                         app.datatourisme_state = DataTourismeState::Error(err.clone());
                         if manual {
                             app.problem = Some(err.into());
@@ -599,8 +605,6 @@ impl CampingApp {
             Ok(track) => {
                 let track = Arc::new(track);
                 self.problem = None;
-                self.selected_id = None;
-                self.all_matches.clear();
                 self.track = Some(track.clone());
                 self.map
                     .update(cx, |map, cx| map.set_track(Some(track), cx));
@@ -622,6 +626,11 @@ impl CampingApp {
         cx: &mut Context<Self>,
     ) {
         let track = Arc::new(track);
+        self.track = Some(track.clone());
+        if let Some(params) = self.current_query_params() {
+            let (ticket, _) = self.query.start_query(params, false);
+            self.query.finish_query(&ticket);
+        }
         self.all_matches = match_campsites_to_track(
             candidates,
             &track,
@@ -629,27 +638,45 @@ impl CampingApp {
             self.config.exclude_campervan_only,
         );
         self.selected_id = self.all_matches.first().map(|m| m.campsite.id.clone());
-        self.track = Some(track.clone());
         self.map
             .update(cx, |map, cx| map.set_track(Some(track), cx));
         self.sync_map_matches(cx);
         cx.notify();
     }
 
+    fn current_query_params(&self) -> Option<QueryParams> {
+        let track = self.track.as_ref()?;
+        Some(QueryParams {
+            track_fingerprint: track.fingerprint.clone(),
+            radius_m: self.config.radius.meters(),
+            exclude_campervan_only: self.config.exclude_campervan_only,
+        })
+    }
+
     fn run_corridor_query(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        let Some(params) = self.current_query_params() else {
+            return;
+        };
+        let (ticket, clear_stale) = self.query.start_query(params, force_refresh);
+        self.spawn_query_task(ticket, clear_stale, cx);
+    }
+
+    fn spawn_query_task(&mut self, ticket: QueryTicket, clear_stale: bool, cx: &mut Context<Self>) {
         let Some(track) = self.track.clone() else {
             return;
         };
-        self.query_generation = self.query_generation.wrapping_add(1);
-        let generation = self.query_generation;
-        self.loading_track = true;
         self.problem = None;
+        if clear_stale {
+            self.all_matches.clear();
+            self.selected_id = None;
+            self.sync_map_matches(cx);
+        }
         let radius = self.config.radius;
         let exclude_cc = self.config.exclude_campervan_only;
+        let force_refresh = ticket.force_refresh;
         let dt = self.datatourisme_campsites.clone();
         let cache_dir = self.config.overpass_cache_dir();
 
-        // Show instant local DATAtourisme matches while Overpass runs if available.
         if !dt.is_empty() && track.bbox.overlaps_france() && self.all_matches.is_empty() {
             let preview = match_campsites_to_track((*dt).clone(), &track, radius.get(), exclude_cc);
             if !preview.is_empty() {
@@ -660,64 +687,67 @@ impl CampingApp {
 
         cx.notify();
 
-        self.query_task = Some(cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    sources::query_track_campsites(
-                        &track,
-                        radius,
-                        exclude_cc,
-                        &dt,
-                        &cache_dir,
-                        force_refresh,
-                    )
-                })
-                .await;
+        self.query_task =
+            Some(cx.spawn(async move |this, cx| {
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        sources::query_track_campsites(
+                            &track,
+                            radius,
+                            exclude_cc,
+                            &dt,
+                            &cache_dir,
+                            force_refresh,
+                        )
+                    })
+                    .await;
 
-            this.update(cx, |app, cx| {
-                if app.query_generation != generation {
-                    return;
-                }
-                app.loading_track = false;
-                match outcome {
-                    Ok(res) => {
-                        app.all_matches = res.matches;
-                        if app.selected_id.as_ref().is_none_or(|id| {
-                            !app.all_matches.iter().any(|m| &m.campsite.id == id)
-                        }) {
-                            app.selected_id =
-                                app.all_matches.first().map(|m| m.campsite.id.clone());
+                this.update(cx, |app, cx| {
+                    match outcome {
+                        Ok(res) => {
+                            if !app.query.finish_query(&ticket) {
+                                return;
+                            }
+                            app.all_matches = res.matches;
+                            if app.selected_id.as_ref().is_none_or(|id| {
+                                !app.all_matches.iter().any(|m| &m.campsite.id == id)
+                            }) {
+                                app.selected_id =
+                                    app.all_matches.first().map(|m| m.campsite.id.clone());
+                            }
+                            if let Some(warn) = res.warning {
+                                app.problem = Some(warn.into());
+                            } else if force_refresh {
+                                app.say(
+                                    format!(
+                                        "Refreshed: {} campsites ({} from OSM{})",
+                                        app.all_matches.len(),
+                                        res.overpass_count,
+                                        if res.datatourisme_used {
+                                            " + DATAtourisme"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                    cx,
+                                );
+                            } else if res.from_overpass_cache {
+                                // Quietly display cached results
+                            }
+                            app.sync_map_matches(cx);
                         }
-                        if let Some(warn) = res.warning {
-                            app.problem = Some(warn.into());
-                        } else if force_refresh {
-                            app.say(
-                                format!(
-                                    "Refreshed: {} campsites ({} from OSM{})",
-                                    app.all_matches.len(),
-                                    res.overpass_count,
-                                    if res.datatourisme_used {
-                                        " + DATAtourisme"
-                                    } else {
-                                        ""
-                                    }
-                                ),
-                                cx,
-                            );
-                        } else if res.from_overpass_cache {
-                            // Quietly display cached results
+                        Err(err) => {
+                            if !app.query.fail_query(&ticket) {
+                                return;
+                            }
+                            app.problem = Some(err.into());
                         }
-                        app.sync_map_matches(cx);
                     }
-                    Err(err) => {
-                        app.problem = Some(err.into());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
+                    cx.notify();
+                })
+                .ok();
+            }));
     }
 
     fn has_active_filters(&self, cx: &App) -> bool {
@@ -875,7 +905,10 @@ impl CampingApp {
         let md = export::to_markdown(track, self.config.radius.get(), &visible);
         cx.write_to_clipboard(ClipboardItem::new_string(md));
         self.say(
-            format!("Copied {} campsites (with phone numbers) to clipboard", visible.len()),
+            format!(
+                "Copied {} campsites (with phone numbers) to clipboard",
+                visible.len()
+            ),
             cx,
         );
     }
@@ -906,10 +939,7 @@ impl CampingApp {
                 let write_res = fs::write(&dest, content);
                 this.update(cx, |app, cx| match write_res {
                     Ok(()) => {
-                        let name = dest
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("file");
+                        let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                         app.say(format!("Exported {count} campsites to {name}"), cx);
                     }
                     Err(err) => {
@@ -953,8 +983,7 @@ impl CampingApp {
     pub fn set_show_map_tiles(&mut self, show: bool, cx: &mut Context<Self>) {
         if show != self.config.show_map_tiles {
             let res = self.config.set_show_map_tiles(show);
-            self.map
-                .update(cx, |map, cx| map.set_show_tiles(show, cx));
+            self.map.update(cx, |map, cx| map.set_show_tiles(show, cx));
             self.report_setting(res, cx);
         }
     }
@@ -1120,7 +1149,7 @@ impl CampingApp {
             with_tooltip(
                 button("refresh-overpass", "", ButtonVariant::Secondary, cx)
                     .h(rems(1.875))
-                    .disabled(self.loading_track)
+                    .disabled(self.query.is_loading())
                     .accessibility_label("Refresh campsite query")
                     .child(icon(IconName::Refresh).size(rems(0.95)))
                     .on_click(cx.listener(|this, _, _, cx| this.run_corridor_query(true, cx))),
@@ -1136,9 +1165,8 @@ impl CampingApp {
                     .disabled(visible_count == 0)
             })
             .collect();
-        export_items.push(
-            MenuItem::new("Copy Markdown list (with phones)").disabled(visible_count == 0),
-        );
+        export_items
+            .push(MenuItem::new("Copy Markdown list (with phones)").disabled(visible_count == 0));
 
         let export_menu = menu(
             "export-menu",
@@ -1203,7 +1231,11 @@ impl CampingApp {
         self.title_bar.drags(header)
     }
 
-    fn filter_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn filter_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
         let any_active = self.has_active_filters(cx);
         let (closed_count, unknown_count) = self.date_status_counts(cx);
@@ -1295,14 +1327,10 @@ impl CampingApp {
             cx.notify();
         }));
 
-        let custom_date = div()
-            .w(rems(6.75))
-            .child(
-                date_input("opening-date-input", &self.date_input, window, cx).when(
-                    invalid_date,
-                    |el| el.border_color(t.danger),
-                ),
-            );
+        let custom_date = div().w(rems(6.75)).child(
+            date_input("opening-date-input", &self.date_input, window, cx)
+                .when(invalid_date, |el| el.border_color(t.danger)),
+        );
 
         let date_active = self.opening_filter.is_active();
         let (mode_label, mode_tip) = if self.include_unknown_dates {
@@ -1464,10 +1492,15 @@ impl CampingApp {
                 .p(rems(0.5))
                 .border_b_1()
                 .border_color(t.divider())
-                .child(search_input("campsite-filter", &self.search_input, window, cx))
+                .child(search_input(
+                    "campsite-filter",
+                    &self.search_input,
+                    window,
+                    cx,
+                ))
         });
 
-        let list_body = if self.loading_track && count == 0 {
+        let list_body = if self.query.is_loading() && count == 0 {
             div()
                 .p(rems(1.))
                 .text_color(t.secondary)
@@ -1476,6 +1509,8 @@ impl CampingApp {
         } else if count == 0 {
             let msg = if self.has_active_filters(cx) && !self.all_matches.is_empty() {
                 "No campsites match the active filters."
+            } else if !self.query.current_displayed_matches() {
+                "Could not load campsites for this radius. Press Refresh to retry."
             } else {
                 "No campsites found within this corridor radius."
             };
@@ -1650,7 +1685,12 @@ impl CampingApp {
                 .relative()
                 .size_full()
                 .child(list)
-                .child(ui::scrollbar("campsite-scrollbar", &scroll_handle, window, cx))
+                .child(ui::scrollbar(
+                    "campsite-scrollbar",
+                    &scroll_handle,
+                    window,
+                    cx,
+                ))
                 .into_any_element()
         };
 
@@ -1794,7 +1834,9 @@ impl CampingApp {
                                     })
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(icon(IconName::Phone).size(rems(0.85)))
-                                    .child(phone.clone().unwrap_or_else(|| "No phone listed".into())),
+                                    .child(
+                                        phone.clone().unwrap_or_else(|| "No phone listed".into()),
+                                    ),
                             )
                             .when_some(phone, |row, _| {
                                 row.child(with_tooltip(
@@ -1849,7 +1891,11 @@ impl CampingApp {
                                         .items_center()
                                         .gap(rems(0.25))
                                         .text_color(t.bright)
-                                        .child(icon(IconName::Calendar).size(rems(0.75)).text_color(t.accent))
+                                        .child(
+                                            icon(IconName::Calendar)
+                                                .size(rems(0.75))
+                                                .text_color(t.accent),
+                                        )
                                         .child(div().truncate().child(format!("Open: {hours}"))),
                                 )
                             }),
@@ -1941,18 +1987,18 @@ impl CampingApp {
             )
     }
 
-    fn footer(&self, visible: &[MatchedCampsite], cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn footer(
+        &self,
+        visible: &[MatchedCampsite],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
         let with_phone = visible.iter().filter(|m| m.campsite.has_phone()).count();
         let stats = if self.track.is_some() {
-            if self.loading_track {
+            if self.query.is_loading() {
                 "Querying OpenStreetMap…".to_owned()
             } else {
-                format!(
-                    "{} campsites · {} with phone",
-                    visible.len(),
-                    with_phone
-                )
+                format!("{} campsites · {} with phone", visible.len(), with_phone)
             }
         } else {
             "No GPX loaded".to_owned()
@@ -2042,16 +2088,15 @@ impl CampingApp {
                 )
         });
 
-        let popup = dialog_popup(cx)
-            .child(dialog_title("Keyboard Shortcuts", cx))
-            .child(div().flex().flex_col().gap(rems(0.125)).children(rows))
-            .child(
-                div().flex().justify_end().child(
+        let popup =
+            dialog_popup(cx)
+                .child(dialog_title("Keyboard Shortcuts", cx))
+                .child(div().flex().flex_col().gap(rems(0.125)).children(rows))
+                .child(div().flex().justify_end().child(
                     button("close-shortcuts", "Close", ButtonVariant::Outline, cx).on_click(
                         cx.listener(|this, _, window, cx| this.toggle_shortcuts(window, cx)),
                     ),
-                ),
-            );
+                ));
 
         dialog(&self.dialog_focus)
             .popup(popup)
@@ -2075,10 +2120,7 @@ impl Render for CampingApp {
 
         let visible = Rc::new(self.visible_matches(cx));
         let top = self.top_bar(visible.len(), window, cx);
-        let filters = self
-            .track
-            .is_some()
-            .then(|| self.filter_bar(window, cx));
+        let filters = self.track.is_some().then(|| self.filter_bar(window, cx));
         let footer = self.footer(&visible, cx);
 
         let problem_banner = self.problem.clone().map(|msg| {
@@ -2538,7 +2580,8 @@ mod tests {
         let _ = cx.capture_screenshot(any_window).unwrap();
         window
             .update(&mut cx, |app, _, cx| {
-                app.map.update(cx, |map, cx| map.inject_mock_tiles_for_bounds(cx));
+                app.map
+                    .update(cx, |map, cx| map.inject_mock_tiles_for_bounds(cx));
             })
             .unwrap();
         let img = cx.capture_screenshot(any_window).unwrap();

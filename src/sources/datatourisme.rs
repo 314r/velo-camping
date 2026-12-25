@@ -1,7 +1,8 @@
 use crate::{
     campsite::{
-        Campsite, DataSource, OpeningPeriod, deduplicate_and_merge, format_opening_periods,
-        is_campervan_only_name, is_excluded_by_text, normalize_phone, normalize_website,
+        Campsite, DataSource, GeoPoint, OpeningPeriod, deduplicate_and_merge,
+        format_opening_periods, is_campervan_only_name, is_excluded_by_text, normalize_phone,
+        normalize_website,
     },
     config::write_atomically,
 };
@@ -39,7 +40,8 @@ impl DataTourismeCache {
     }
 
     pub fn is_stale(&self) -> bool {
-        self.version < CACHE_VERSION || unix_now().saturating_sub(self.synced_unix) >= STALE_AFTER_SECS
+        self.version < CACHE_VERSION
+            || unix_now().saturating_sub(self.synced_unix) >= STALE_AFTER_SECS
     }
 
     pub fn age_label(&self) -> String {
@@ -345,7 +347,10 @@ fn parse_datatourisme_object(obj: &Value) -> Option<Campsite> {
     let loc = extract_location(obj.get("isLocatedAt")?)?;
     let (phone, email, website) = extract_contact(obj.get("hasContact"));
     let stars = extract_stars(obj.get("hasReview"));
-    let opening_periods = extract_opening_periods(obj.get("isLocatedAt"), obj.get("schema:openingHoursSpecification"));
+    let opening_periods = extract_opening_periods(
+        obj.get("isLocatedAt"),
+        obj.get("schema:openingHoursSpecification"),
+    );
     let opening_hours = format_opening_periods(&opening_periods);
 
     let municipal = name.to_lowercase().contains("municipal");
@@ -397,7 +402,10 @@ fn extract_localized_text(val: Option<&Value>) -> Option<String> {
     let val = val?;
     match val {
         Value::String(s) => clean_opt(s),
-        Value::Object(map) => map.get("@value").and_then(Value::as_str).and_then(clean_opt),
+        Value::Object(map) => map
+            .get("@value")
+            .and_then(Value::as_str)
+            .and_then(clean_opt),
         Value::Array(arr) => {
             // Prefer French label, fall back to first non-empty label.
             for item in arr {
@@ -445,15 +453,11 @@ fn extract_location(val: &Value) -> Option<ParsedLocation> {
         Value::Array(arr) => arr.first()?,
         other => other,
     };
-    let lat = parse_jsonld_f64(geo.get("schema:latitude")?)?;
-    let lon = parse_jsonld_f64(geo.get("schema:longitude")?)?;
-    if !lat.is_finite()
-        || !lon.is_finite()
-        || !(-90.0..=90.0).contains(&lat)
-        || !(-180.0..=180.0).contains(&lon)
-    {
-        return None;
-    }
+    let coords = GeoPoint::new(
+        parse_jsonld_f64(geo.get("schema:latitude")?)?,
+        parse_jsonld_f64(geo.get("schema:longitude")?)?,
+    )?;
+    let (lat, lon) = (coords.lat, coords.lon);
 
     let addr = loc.get("schema:address").and_then(|a| match a {
         Value::Array(arr) => arr.first(),
@@ -468,13 +472,11 @@ fn extract_location(val: &Value) -> Option<ParsedLocation> {
             collect_strings(s, &mut parts);
             (!parts.is_empty()).then(|| parts.join(", "))
         });
-    let postcode = addr
-        .and_then(|a| a.get("schema:postalCode"))
-        .and_then(|v| {
-            let mut parts = Vec::new();
-            collect_strings(v, &mut parts);
-            parts.into_iter().next()
-        });
+    let postcode = addr.and_then(|a| a.get("schema:postalCode")).and_then(|v| {
+        let mut parts = Vec::new();
+        collect_strings(v, &mut parts);
+        parts.into_iter().next()
+    });
     let city = addr
         .and_then(|a| a.get("schema:addressLocality"))
         .and_then(|v| {
@@ -744,7 +746,10 @@ mod tests {
         assert_eq!(c.stars, Some(3));
         assert!(c.municipal);
         assert_eq!(c.opening_periods.len(), 1);
-        assert_eq!(c.opening_periods[0], OpeningPeriod::new(4, 30, 10, 3).unwrap());
+        assert_eq!(
+            c.opening_periods[0],
+            OpeningPeriod::new(4, 30, 10, 3).unwrap()
+        );
         assert_eq!(c.opening_hours.as_deref(), Some("30 Apr – 03 Oct"));
     }
 }

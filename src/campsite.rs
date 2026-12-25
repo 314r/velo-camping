@@ -2,6 +2,22 @@ use crate::gpx::{GpxTrack, Side, haversine_km};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeoPoint {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+impl GeoPoint {
+    pub fn new(lat: f64, lon: f64) -> Option<Self> {
+        (lat.is_finite()
+            && lon.is_finite()
+            && (-90.0..=90.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lon))
+        .then_some(Self { lat, lon })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DataSource {
@@ -232,7 +248,9 @@ fn parse_date_range_segment(seg: &str) -> Option<OpeningPeriod> {
 fn parse_month_day_endpoint(part: &str, is_start: bool) -> Option<(u8, u8)> {
     // Numeric DD/MM or DD.MM (optionally followed by hours/weekdays)
     let first_tok = part.split_whitespace().next()?;
-    if let Some((a, b)) = first_tok.split_once('/').or_else(|| first_tok.split_once('.'))
+    if let Some((a, b)) = first_tok
+        .split_once('/')
+        .or_else(|| first_tok.split_once('.'))
         && let (Ok(d), Ok(m)) = (a.parse::<u8>(), b.parse::<u8>())
         && (1..=12).contains(&m)
         && (1..=31).contains(&d)
@@ -397,11 +415,7 @@ impl Campsite {
         if self.opening_periods.is_empty() {
             return OpenStatus::Unknown;
         }
-        if self
-            .opening_periods
-            .iter()
-            .any(|p| p.overlaps_month(month))
-        {
+        if self.opening_periods.iter().any(|p| p.overlaps_month(month)) {
             OpenStatus::Open
         } else {
             OpenStatus::Closed
@@ -910,7 +924,10 @@ mod tests {
     #[test]
     fn excludes_naturists_gites_and_youth_hostels() {
         assert!(is_excluded_by_text("Camping Naturiste La Sablière", ""));
-        assert!(is_excluded_by_text("Domaine de Bélézy", "Centre naturiste familial"));
+        assert!(is_excluded_by_text(
+            "Domaine de Bélézy",
+            "Centre naturiste familial"
+        ));
         assert!(is_excluded_by_text("Auberge de Jeunesse HI Orléans", ""));
         assert!(is_excluded_by_text("Gîte d'étape du Moulin", ""));
         assert!(is_excluded_by_text("Refuge du Col", ""));
@@ -922,11 +939,17 @@ mod tests {
 
     #[test]
     fn detects_campervan_only_areas() {
-        assert!(is_campervan_only_name("Aire camping-car de Saint Avertin", None));
+        assert!(is_campervan_only_name(
+            "Aire camping-car de Saint Avertin",
+            None
+        ));
         assert!(is_campervan_only_name("Camping-Car Park de Saumur", None));
         assert!(is_campervan_only_name("Camping du Lac", Some(false)));
         assert!(!is_campervan_only_name("Camping Municipal de Blois", None));
-        assert!(!is_campervan_only_name("Aire camping-car de Test", Some(true)));
+        assert!(!is_campervan_only_name(
+            "Aire camping-car de Test",
+            Some(true)
+        ));
     }
 
     #[test]

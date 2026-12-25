@@ -9,6 +9,7 @@ mod gpx;
 mod look;
 mod macos;
 mod map;
+mod query;
 mod settings;
 mod shortcuts;
 mod sources;
@@ -61,9 +62,8 @@ fn main() {
             let options = window_options(cx);
             let opening = cx.open_window(options, |window, cx| {
                 window.set_window_title("Camping");
-                let view = cx.new(|cx| {
-                    CampingApp::new(config, initial_gpx, config_problem, window, cx)
-                });
+                let view =
+                    cx.new(|cx| CampingApp::new(config, initial_gpx, config_problem, window, cx));
                 if MAC {
                     macos::follow_appearance(&view, window, cx);
                 }

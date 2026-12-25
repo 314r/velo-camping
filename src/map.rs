@@ -123,7 +123,10 @@ impl MapView {
 
     pub fn set_selected(&mut self, selected: Option<usize>, pan: bool, cx: &mut Context<Self>) {
         self.selected = selected;
-        if pan && let Some(idx) = selected && let Some(m) = self.matches.get(idx) {
+        if pan
+            && let Some(idx) = selected
+            && let Some(m) = self.matches.get(idx)
+        {
             self.center_lat = m.campsite.lat;
             self.center_lon = m.campsite.lon;
             if self.zoom < 11.0 {
@@ -252,7 +255,9 @@ impl MapView {
     }
 
     fn ensure_visible_tiles(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
-        if !self.show_tiles || bounds.size.width <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO
+        if !self.show_tiles
+            || bounds.size.width <= Pixels::ZERO
+            || bounds.size.height <= Pixels::ZERO
         {
             return;
         }
@@ -346,7 +351,8 @@ impl MapView {
             if self.dragged {
                 let scale = TILE_SIZE * 2f64.powf(self.zoom);
                 let (nx, ny) = lat_lon_to_norm(start_lat, start_lon);
-                let (lat, lon) = norm_to_lat_lon(nx - dx / scale, (ny - dy / scale).clamp(0.01, 0.99));
+                let (lat, lon) =
+                    norm_to_lat_lon(nx - dx / scale, (ny - dy / scale).clamp(0.01, 0.99));
                 self.center_lat = lat.clamp(-85.0, 85.0);
                 self.center_lon = wrap_lon(lon);
                 cx.notify();
@@ -372,12 +378,7 @@ impl MapView {
         }
     }
 
-    fn on_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let dy = match event.delta {
             ScrollDelta::Pixels(p) => f32::from(p.y) as f64 / 120.0,
             ScrollDelta::Lines(l) => l.y as f64 * 0.45,
@@ -408,7 +409,9 @@ impl Render for MapView {
                 move |bounds, _, cx| {
                     entity.update(cx, |map, cx| {
                         map.last_bounds = bounds;
-                        if map.needs_fit && bounds.size.width > px(20.) && bounds.size.height > px(20.)
+                        if map.needs_fit
+                            && bounds.size.width > px(20.)
+                            && bounds.size.height > px(20.)
                         {
                             map.apply_fit(bounds.size);
                         }
@@ -619,7 +622,10 @@ fn paint_tiles(map: &MapView, bounds: Bounds<Pixels>, window: &mut Window) {
             let top = center_y + (f64::from(ty) / f64::from(n) - cy_n) * scale;
             let tile_bounds = Bounds::new(
                 point(px(left.floor() as f32), px(top.floor() as f32)),
-                size(px(tile_px.ceil() as f32 + 1.0), px(tile_px.ceil() as f32 + 1.0)),
+                size(
+                    px(tile_px.ceil() as f32 + 1.0),
+                    px(tile_px.ceil() as f32 + 1.0),
+                ),
             );
             let _ = window.paint_image(
                 tile_bounds,
@@ -647,8 +653,7 @@ fn paint_vector_grid(
         2.0
     };
     let (lat_top, lon_left) = map.screen_to_lat_lon(bounds.origin, bounds);
-    let (lat_bot, lon_right) =
-        map.screen_to_lat_lon(bounds.bottom_right(), bounds);
+    let (lat_bot, lon_right) = map.screen_to_lat_lon(bounds.bottom_right(), bounds);
 
     let grid_color = theme.foreground.opacity(0.07);
     let mut lon = (lon_left / step).floor() * step;
@@ -780,12 +785,7 @@ fn paint_markers(
         } else {
             no_phone_fill
         };
-        let mut halo = fill(
-            Bounds::new(point(pt.x - px(12.), pt.y - px(12.)), size(px(24.), px(24.))),
-            theme.accent.opacity(0.32),
-        );
-        halo.corner_radii = px(12.).into();
-        window.paint_quad(halo);
+        paint_circle(pt, 12.0, theme.accent.opacity(0.32), window);
         paint_marker_pin(pt, 7.0, color, window);
     }
 
@@ -793,55 +793,33 @@ fn paint_markers(
         && let Some(m) = map.matches.get(idx)
     {
         let pt = map.project_to_screen(m.campsite.lat, m.campsite.lon, bounds);
-        let mut ring = fill(
-            Bounds::new(point(pt.x - px(15.), pt.y - px(15.)), size(px(30.), px(30.))),
-            selected_fill.opacity(0.35),
-        );
-        ring.corner_radii = px(15.).into();
-        window.paint_quad(ring);
+        paint_circle(pt, 15.0, selected_fill.opacity(0.35), window);
         paint_marker_pin(pt, 8.0, selected_fill, window);
     }
 }
 
-fn paint_marker_pin(
-    center: Point<Pixels>,
-    radius: f32,
-    inner: gpui::Hsla,
-    window: &mut Window,
-) {
-    // Dark outer shadow ring -> crisp white ring -> saturated inner dot.
-    // Note: paint_quad expects corner_radii <= half the quad size.
-    let shadow_r = radius + 3.0;
-    let mut shadow = fill(
-        Bounds::new(
-            point(center.x - px(shadow_r), center.y - px(shadow_r)),
-            size(px(shadow_r * 2.), px(shadow_r * 2.)),
-        ),
+fn paint_marker_pin(center: Point<Pixels>, radius: f32, inner: gpui::Hsla, window: &mut Window) {
+    paint_circle(
+        center,
+        radius + 3.0,
         gpui::Hsla::from(rgb(0x09090b)).opacity(0.78),
+        window,
     );
-    shadow.corner_radii = px(shadow_r).into();
-    window.paint_quad(shadow);
+    paint_circle(center, radius + 1.8, rgb(0xffffff).into(), window);
+    paint_circle(center, radius, inner, window);
+}
 
-    let white_r = radius + 1.8;
-    let mut outer = fill(
+fn paint_circle(center: Point<Pixels>, radius: f32, color: gpui::Hsla, window: &mut Window) {
+    let r = radius.max(0.5);
+    let mut quad = fill(
         Bounds::new(
-            point(center.x - px(white_r), center.y - px(white_r)),
-            size(px(white_r * 2.), px(white_r * 2.)),
+            point(center.x - px(r), center.y - px(r)),
+            size(px(r * 2.), px(r * 2.)),
         ),
-        rgb(0xffffff),
+        color,
     );
-    outer.corner_radii = px(white_r).into();
-    window.paint_quad(outer);
-
-    let mut dot = fill(
-        Bounds::new(
-            point(center.x - px(radius), center.y - px(radius)),
-            size(px(radius * 2.), px(radius * 2.)),
-        ),
-        inner,
-    );
-    dot.corner_radii = px(radius).into();
-    window.paint_quad(dot);
+    quad.corner_radii = px(r).into();
+    window.paint_quad(quad);
 }
 
 fn load_or_fetch_tile(key: TileKey, cache_dir: &Path) -> Result<Arc<RenderImage>, String> {
@@ -852,7 +830,10 @@ fn load_or_fetch_tile(key: TileKey, cache_dir: &Path) -> Result<Arc<RenderImage>
     let png_bytes = if let Ok(bytes) = fs::read(&tile_path) {
         bytes
     } else {
-        let url = format!("https://tile.openstreetmap.org/{}/{}/{}.png", key.z, key.x, key.y);
+        let url = format!(
+            "https://tile.openstreetmap.org/{}/{}/{}.png",
+            key.z, key.x, key.y
+        );
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(10)))
             .user_agent(USER_AGENT)

@@ -2,6 +2,57 @@ use crate::{campsite::MatchedCampsite, config::ExportFormat, gpx::GpxTrack};
 use serde::Serialize;
 use std::fmt::Write;
 
+#[derive(Serialize)]
+struct ExportRow<'a> {
+    route_km: f64,
+    detour_km: f64,
+    side: &'a str,
+    #[serde(skip)]
+    side_short: &'a str,
+    name: &'a str,
+    phone: Option<&'a str>,
+    email: Option<&'a str>,
+    website: Option<&'a str>,
+    full_address: Option<String>,
+    address: Option<&'a str>,
+    postcode: Option<&'a str>,
+    city: Option<&'a str>,
+    stars: Option<u8>,
+    municipal: bool,
+    opening_hours: Option<String>,
+    lat: f64,
+    lon: f64,
+    source: &'a str,
+    osm_url: Option<&'a str>,
+}
+
+impl<'a> ExportRow<'a> {
+    fn from_match(m: &'a MatchedCampsite) -> Self {
+        let c = &m.campsite;
+        Self {
+            route_km: (m.route_km * 10.0).round() / 10.0,
+            detour_km: (m.detour_km * 100.0).round() / 100.0,
+            side: m.side.label(),
+            side_short: m.side.short(),
+            name: &c.name,
+            phone: c.phone.as_deref(),
+            email: c.email.as_deref(),
+            website: c.website.as_deref(),
+            full_address: c.full_address(),
+            address: c.address.as_deref(),
+            postcode: c.postcode.as_deref(),
+            city: c.city.as_deref(),
+            stars: c.stars,
+            municipal: c.municipal,
+            opening_hours: c.opening_summary(),
+            lat: c.lat,
+            lon: c.lon,
+            source: c.source.label(),
+            osm_url: c.osm_url.as_deref(),
+        }
+    }
+}
+
 pub fn format_export(
     format: ExportFormat,
     track: &GpxTrack,
@@ -33,36 +84,39 @@ pub fn suggested_filename(track: &GpxTrack, format: ExportFormat) -> String {
             }
         })
         .collect();
-    format!("{}-campsites.{}", safe.trim_matches('-'), format.extension())
+    format!(
+        "{}-campsites.{}",
+        safe.trim_matches('-'),
+        format.extension()
+    )
 }
 
 pub fn to_csv(matches: &[MatchedCampsite]) -> String {
     let mut out = String::from(
         "route_km,detour_km,side,name,phone,full_address,address,postcode,city,stars,municipal,website,email,opening_hours,lat,lon,source\n",
     );
-    for m in matches {
-        let c = &m.campsite;
-        let stars = c.stars.map(|s| s.to_string()).unwrap_or_default();
-        let row = [
-            format!("{:.1}", m.route_km),
-            format!("{:.2}", m.detour_km),
-            m.side.label().to_owned(),
-            c.name.clone(),
-            c.phone.clone().unwrap_or_default(),
-            c.full_address().unwrap_or_default(),
-            c.address.clone().unwrap_or_default(),
-            c.postcode.clone().unwrap_or_default(),
-            c.city.clone().unwrap_or_default(),
+    for row in matches.iter().map(ExportRow::from_match) {
+        let stars = row.stars.map(|s| s.to_string()).unwrap_or_default();
+        let fields = [
+            format!("{:.1}", row.route_km),
+            format!("{:.2}", row.detour_km),
+            row.side.to_owned(),
+            row.name.to_owned(),
+            row.phone.unwrap_or_default().to_owned(),
+            row.full_address.unwrap_or_default(),
+            row.address.unwrap_or_default().to_owned(),
+            row.postcode.unwrap_or_default().to_owned(),
+            row.city.unwrap_or_default().to_owned(),
             stars,
-            if c.municipal { "yes" } else { "no" }.to_owned(),
-            c.website.clone().unwrap_or_default(),
-            c.email.clone().unwrap_or_default(),
-            c.opening_summary().unwrap_or_default(),
-            format!("{:.6}", c.lat),
-            format!("{:.6}", c.lon),
-            c.source.label().to_owned(),
+            if row.municipal { "yes" } else { "no" }.to_owned(),
+            row.website.unwrap_or_default().to_owned(),
+            row.email.unwrap_or_default().to_owned(),
+            row.opening_hours.unwrap_or_default(),
+            format!("{:.6}", row.lat),
+            format!("{:.6}", row.lon),
+            row.source.to_owned(),
         ];
-        for (i, field) in row.iter().enumerate() {
+        for (i, field) in fields.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -101,52 +155,49 @@ pub fn to_gpx_waypoints(track_name: &str, matches: &[MatchedCampsite]) -> String
     );
     out.push_str("  </metadata>\n");
 
-    for m in matches {
-        let c = &m.campsite;
-        let _ = writeln!(out, "  <wpt lat=\"{:.6}\" lon=\"{:.6}\">", c.lat, c.lon);
-        let _ = writeln!(out, "    <name>{}</name>", escape_xml(&c.name));
+    for row in matches.iter().map(ExportRow::from_match) {
+        let _ = writeln!(out, "  <wpt lat=\"{:.6}\" lon=\"{:.6}\">", row.lat, row.lon);
+        let _ = writeln!(out, "    <name>{}</name>", escape_xml(row.name));
 
         let mut cmt_parts = vec![format!(
             "km {:.1} (+{:.1} km {})",
-            m.route_km,
-            m.detour_km,
-            m.side.short()
+            row.route_km, row.detour_km, row.side_short
         )];
-        if let Some(phone) = &c.phone {
+        if let Some(phone) = row.phone {
             cmt_parts.push(format!("Tel: {phone}"));
         }
-        if let Some(addr) = c.full_address() {
-            cmt_parts.push(addr);
+        if let Some(addr) = row.full_address.as_deref() {
+            cmt_parts.push(addr.to_owned());
         }
-        if let Some(stars) = c.stars {
+        if let Some(stars) = row.stars {
             cmt_parts.push(format!("{stars}*"));
         }
         let _ = writeln!(out, "    <cmt>{}</cmt>", escape_xml(&cmt_parts.join(" | ")));
 
         let mut desc_lines = Vec::new();
-        if let Some(phone) = &c.phone {
+        if let Some(phone) = row.phone {
             desc_lines.push(format!("Phone: {phone}"));
         }
-        if let Some(addr) = c.full_address() {
+        if let Some(addr) = row.full_address.as_deref() {
             desc_lines.push(format!("Address: {addr}"));
         }
-        if let Some(email) = &c.email {
+        if let Some(email) = row.email {
             desc_lines.push(format!("Email: {email}"));
         }
-        if let Some(website) = &c.website {
+        if let Some(website) = row.website {
             desc_lines.push(format!("Website: {website}"));
         }
-        if let Some(hours) = c.opening_summary() {
+        if let Some(hours) = row.opening_hours.as_deref() {
             desc_lines.push(format!("Open: {hours}"));
         }
-        desc_lines.push(format!("Source: {}", c.source.label()));
+        desc_lines.push(format!("Source: {}", row.source));
         let _ = writeln!(
             out,
             "    <desc>{}</desc>",
             escape_xml(&desc_lines.join("\n"))
         );
 
-        if let Some(website) = &c.website {
+        if let Some(website) = row.website {
             let _ = writeln!(out, "    <link href=\"{}\"/>", escape_xml(website));
         }
         out.push_str("    <sym>Campground</sym>\n");
@@ -171,30 +222,28 @@ pub fn to_markdown(track: &GpxTrack, radius_km: f64, matches: &[MatchedCampsite]
     );
     out.push_str("| km | Detour | Campsite | Phone | Address | Open | Stars | Website |\n");
     out.push_str("|---:|---:|---|---|---|---|---:|---|\n");
-    for m in matches {
-        let c = &m.campsite;
-        let phone = c.phone.as_deref().unwrap_or("—");
-        let address = c.full_address().unwrap_or_else(|| "—".into());
-        let open = c.opening_summary().unwrap_or_else(|| "—".into());
-        let stars = c
+    for row in matches.iter().map(ExportRow::from_match) {
+        let phone = row.phone.unwrap_or("—");
+        let address = row.full_address.as_deref().unwrap_or("—");
+        let open = row.opening_hours.as_deref().unwrap_or("—");
+        let stars = row
             .stars
             .map(|n| "★".repeat(usize::from(n)))
             .unwrap_or_else(|| "—".into());
-        let website = c
+        let website = row
             .website
-            .as_deref()
             .map(|u| format!("[link]({u})"))
             .unwrap_or_else(|| "—".into());
         let _ = writeln!(
             out,
             "| {:.1} | +{:.1} km ({}) | {} | {} | {} | {} | {} | {} |",
-            m.route_km,
-            m.detour_km,
-            m.side.short(),
-            escape_md(&c.name),
+            row.route_km,
+            row.detour_km,
+            row.side_short,
+            escape_md(row.name),
             escape_md(phone),
-            escape_md(&address),
-            escape_md(&open),
+            escape_md(address),
+            escape_md(open),
             stars,
             website,
         );
@@ -202,55 +251,8 @@ pub fn to_markdown(track: &GpxTrack, radius_km: f64, matches: &[MatchedCampsite]
     out
 }
 
-#[derive(Serialize)]
-struct JsonRow<'a> {
-    route_km: f64,
-    detour_km: f64,
-    side: &'a str,
-    name: &'a str,
-    phone: Option<&'a str>,
-    email: Option<&'a str>,
-    website: Option<&'a str>,
-    full_address: Option<String>,
-    address: Option<&'a str>,
-    postcode: Option<&'a str>,
-    city: Option<&'a str>,
-    stars: Option<u8>,
-    municipal: bool,
-    opening_hours: Option<String>,
-    lat: f64,
-    lon: f64,
-    source: &'a str,
-    osm_url: Option<&'a str>,
-}
-
 pub fn to_json(matches: &[MatchedCampsite]) -> String {
-    let rows: Vec<JsonRow<'_>> = matches
-        .iter()
-        .map(|m| {
-            let c = &m.campsite;
-            JsonRow {
-                route_km: (m.route_km * 10.0).round() / 10.0,
-                detour_km: (m.detour_km * 100.0).round() / 100.0,
-                side: m.side.label(),
-                name: &c.name,
-                phone: c.phone.as_deref(),
-                email: c.email.as_deref(),
-                website: c.website.as_deref(),
-                full_address: c.full_address(),
-                address: c.address.as_deref(),
-                postcode: c.postcode.as_deref(),
-                city: c.city.as_deref(),
-                stars: c.stars,
-                municipal: c.municipal,
-                opening_hours: c.opening_summary(),
-                lat: c.lat,
-                lon: c.lon,
-                source: c.source.label(),
-                osm_url: c.osm_url.as_deref(),
-            }
-        })
-        .collect();
+    let rows: Vec<ExportRow<'_>> = matches.iter().map(ExportRow::from_match).collect();
     serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
 }
 
@@ -315,17 +317,14 @@ mod tests {
     }
 
     #[test]
-    fn csv_includes_phone_full_address_and_escapes_quotes() {
-        let (_, matches) = fixture();
+    fn every_export_format_includes_phone_full_address_and_opening_hours() {
+        let (track, matches) = fixture();
         let csv = to_csv(&matches);
         assert!(csv.contains("+33 2 54 20 46 96"));
         assert!(csv.contains("\"10 Rue du Bac, 41150 Chaumont-sur-Loire\""));
+        assert!(csv.contains("Apr-Oct"));
         assert!(csv.contains("\"Camping \"\"Les Cèdres\"\", Loire\""));
-    }
 
-    #[test]
-    fn gpx_waypoints_are_valid_xml_with_phone_and_full_address() {
-        let (track, matches) = fixture();
         let xml = to_gpx_waypoints(&track.name, &matches);
         let doc = roxmltree::Document::parse(&xml).expect("valid GPX XML");
         let wpt = doc
@@ -339,16 +338,15 @@ mod tests {
             .unwrap();
         assert!(cmt.contains("+33 2 54 20 46 96"));
         assert!(cmt.contains("10 Rue du Bac, 41150 Chaumont-sur-Loire"));
-    }
 
-    #[test]
-    fn markdown_and_json_include_phone_and_full_address() {
-        let (track, matches) = fixture();
         let md = to_markdown(&track, 5.0, &matches);
         assert!(md.contains("+33 2 54 20 46 96"));
         assert!(md.contains("10 Rue du Bac, 41150 Chaumont-sur-Loire"));
+        assert!(md.contains("Apr-Oct"));
+
         let json = to_json(&matches);
         assert!(json.contains("\"+33 2 54 20 46 96\""));
         assert!(json.contains("\"full_address\": \"10 Rue du Bac, 41150 Chaumont-sur-Loire\""));
+        assert!(json.contains("\"opening_hours\": \"Apr-Oct\""));
     }
 }

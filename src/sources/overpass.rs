@@ -1,6 +1,6 @@
 use crate::{
     campsite::{
-        Campsite, DataSource, OpeningPeriod, is_campervan_only_name, is_excluded_by_text,
+        Campsite, DataSource, GeoPoint, OpeningPeriod, is_campervan_only_name, is_excluded_by_text,
         normalize_phone, normalize_website, parse_osm_opening_periods,
     },
     checked::RadiusKm,
@@ -49,7 +49,8 @@ pub fn fetch_corridor(
     let cache_path = cache_dir.join(&cache_name);
     let now = unix_now();
 
-    if !force_refresh && let Ok(raw) = fs::read_to_string(&cache_path)
+    if !force_refresh
+        && let Ok(raw) = fs::read_to_string(&cache_path)
         && let Ok(cached) = serde_json::from_str::<CachedOverpass>(&raw)
         && cached.version >= CACHE_VERSION
         && now.saturating_sub(cached.fetched_unix) < CACHE_TTL_SECS
@@ -160,17 +161,20 @@ pub fn parse_overpass_json(json: &str) -> Result<Vec<Campsite>, String> {
 }
 
 fn element_to_campsite(el: OverpassElement) -> Option<Campsite> {
-    let (lat, lon) = match (el.lat, el.lon, el.center) {
-        (Some(lat), Some(lon), _) => (lat, lon),
-        (_, _, Some(c)) => (c.lat, c.lon),
+    let coords = match (el.lat, el.lon, el.center) {
+        (Some(lat), Some(lon), _) => GeoPoint::new(lat, lon)?,
+        (_, _, Some(c)) => GeoPoint::new(c.lat, c.lon)?,
         _ => return None,
     };
-    if !lat.is_finite() || !lon.is_finite() {
-        return None;
-    }
+    let (lat, lon) = (coords.lat, coords.lon);
 
     let tags = &el.tags;
-    let get = |k: &str| tags.get(k).map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let get = |k: &str| {
+        tags.get(k)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
 
     // Strict exclusions on OSM tags: naturist camps, youth hostels, backcountry bivouac-only, gîtes
     if is_excluded_osm_tags(tags) {
@@ -249,12 +253,13 @@ fn element_to_campsite(el: OverpassElement) -> Option<Campsite> {
         .as_deref()
         .map(parse_osm_opening_periods)
         .unwrap_or_default();
-    if opening_periods.is_empty()
-        && get("seasonal").is_some_and(|s| s.eq_ignore_ascii_case("no"))
-    {
+    if opening_periods.is_empty() && get("seasonal").is_some_and(|s| s.eq_ignore_ascii_case("no")) {
         opening_periods.push(OpeningPeriod::year_round());
     }
-    let osm_url = Some(format!("https://www.openstreetmap.org/{}/{}", el.kind, el.id));
+    let osm_url = Some(format!(
+        "https://www.openstreetmap.org/{}/{}",
+        el.kind, el.id
+    ));
 
     Some(Campsite {
         id: format!("osm:{}:{}", el.kind, el.id),

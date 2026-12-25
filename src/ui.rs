@@ -23,8 +23,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", Confirm, Some("Dialog")),
         KeyBinding::new("escape", Cancel, Some("PopoverMenu")),
         KeyBinding::new("enter", Confirm, Some("PopoverMenu")),
-        KeyBinding::new("escape", Cancel, Some("Choice")),
-        KeyBinding::new("enter", Confirm, Some("Choice")),
         KeyBinding::new("tab", FocusNext, Some("FocusScope")),
         KeyBinding::new("shift-tab", FocusPrev, Some("FocusScope")),
     ]);
@@ -46,6 +44,12 @@ pub enum ButtonVariant {
     Secondary,
     Accent,
     Danger,
+}
+
+impl ButtonVariant {
+    pub const fn toggle(active: bool) -> Self {
+        if active { Self::Accent } else { Self::Outline }
+    }
 }
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -158,29 +162,22 @@ impl RenderOnce for Button {
         let hover_fill = self.hover_fill;
         let hover_border = self.hover_border;
         let pressed_fill = self.pressed_fill;
+        let apply_highlight = move |mut style: StyleRefinement| {
+            if let Some(bg) = hover_fill {
+                style = style.bg(bg);
+            }
+            if let Some(border) = hover_border {
+                style = style.border_color(border);
+            }
+            style
+        };
 
         let mut base = self
             .base
             .cursor_pointer()
             .when_some(focus, |base, focus| base.track_focus(&focus.tab_stop(true)))
-            .hover(move |mut style| {
-                if let Some(bg) = hover_fill {
-                    style = style.bg(bg);
-                }
-                if let Some(border) = hover_border {
-                    style = style.border_color(border);
-                }
-                style
-            })
-            .focus_visible(move |mut style| {
-                if let Some(bg) = hover_fill {
-                    style = style.bg(bg);
-                }
-                if let Some(border) = hover_border {
-                    style = style.border_color(border);
-                }
-                style
-            })
+            .hover(apply_highlight)
+            .focus_visible(apply_highlight)
             .active(move |mut style| {
                 if let Some(bg) = pressed_fill {
                     style = style.bg(bg);
@@ -710,360 +707,6 @@ impl RenderOnce for PopoverMenu {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ChoiceItem {
-    pub value: SharedString,
-    pub label: SharedString,
-    pub disabled: bool,
-}
-
-impl ChoiceItem {
-    pub fn new(value: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
-        Self {
-            value: value.into(),
-            label: label.into(),
-            disabled: false,
-        }
-    }
-}
-
-pub struct ChoiceState {
-    items: Vec<ChoiceItem>,
-    selected: Option<usize>,
-    cursor: Option<usize>,
-    open: bool,
-    disabled: bool,
-    label: SharedString,
-    placeholder: SharedString,
-    trigger_focus: FocusHandle,
-    popup_focus: FocusHandle,
-    scroll: ScrollHandle,
-    trigger_bounds: Bounds<Pixels>,
-}
-
-impl ChoiceState {
-    pub fn new(items: Vec<ChoiceItem>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self {
-            items,
-            selected: None,
-            cursor: None,
-            open: false,
-            disabled: false,
-            label: "Choose an option".into(),
-            placeholder: "Choose an option…".into(),
-            trigger_focus: cx.focus_handle(),
-            popup_focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
-            trigger_bounds: Bounds::default(),
-        }
-    }
-
-    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.label = label.into();
-        self
-    }
-
-    pub fn default_selected(mut self, index: usize) -> Self {
-        self.selected = self
-            .items
-            .get(index)
-            .filter(|item| !item.disabled)
-            .map(|_| index);
-        self
-    }
-
-    pub fn selected(&self) -> Option<&ChoiceItem> {
-        self.selected.and_then(|i| self.items.get(i))
-    }
-
-    pub fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.disabled || self.open == open {
-            return;
-        }
-        self.open = open;
-        if open {
-            self.cursor = self
-                .selected
-                .or_else(|| self.items.iter().position(|item| !item.disabled));
-            self.popup_focus.focus(window, cx);
-        } else {
-            self.trigger_focus.focus(window, cx);
-        }
-        cx.notify();
-        window.refresh();
-    }
-
-    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.cursor.filter(|&i| !self.items[i].disabled) {
-            self.selected = Some(index);
-            self.set_open(false, window, cx);
-        }
-    }
-
-    fn handle_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match key {
-            "up" | "down" | "home" | "end" => {
-                if !self.open {
-                    self.set_open(true, window, cx);
-                } else {
-                    self.navigate(key, cx);
-                }
-            }
-            "enter" | "space" => {
-                if self.open {
-                    self.commit(window, cx);
-                } else {
-                    self.set_open(true, window, cx);
-                }
-            }
-            "escape" => self.set_open(false, window, cx),
-            _ => {}
-        }
-        window.refresh();
-    }
-
-    fn navigate(&mut self, key: &str, cx: &mut Context<Self>) {
-        let enabled: Vec<_> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, item)| (!item.disabled).then_some(i))
-            .collect();
-        self.cursor = next_enabled(&enabled, self.cursor, key);
-        if let Some(row) = self.cursor {
-            self.scroll.scroll_to_item(row);
-        }
-        cx.notify();
-    }
-}
-
-impl Focusable for ChoiceState {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.trigger_focus.clone()
-    }
-}
-
-pub fn select(
-    id: impl Into<ElementId>,
-    state: &Entity<ChoiceState>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Stateful<Div> {
-    let id = id.into();
-    let t = cx.theme().clone();
-    let corners = cx.corners();
-    let choice = state.read(cx);
-    let label = choice
-        .selected()
-        .map(|item| item.label.clone())
-        .unwrap_or_else(|| choice.placeholder.clone());
-    let open = choice.open;
-    let disabled = choice.disabled;
-    let popup_focus = choice.popup_focus.clone();
-    let trigger_focus = choice.trigger_focus.clone();
-    let accessible_label = choice.label.clone();
-    let cursor = choice.cursor;
-    let selected = choice.selected;
-    let items = choice.items.clone();
-    let scroll = choice.scroll.clone();
-    let trigger_bounds = choice.trigger_bounds;
-
-    let toggle = state.clone();
-    let trigger = button((id.clone(), "trigger"), "", ButtonVariant::Secondary, cx)
-        .focusable(false)
-        .disabled(disabled)
-        .w_full()
-        .justify_start()
-        .accessibility_label(accessible_label.clone())
-        .border_color(t.control_border())
-        .bg(t.normal_fill())
-        .child(div().flex_1().min_w_0().truncate().child(label))
-        .child(icon(IconName::ChevronDown).size(rems(0.875)))
-        .on_click(move |_, window, cx| {
-            toggle.update(cx, |state, cx| state.set_open(!state.open, window, cx));
-        });
-
-    let measure = state.clone();
-    let probe = canvas(
-        move |bounds, _, cx| {
-            measure.update(cx, |state, _| {
-                state.trigger_bounds = bounds;
-            });
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .inset_0();
-
-    let popup = open.then(|| {
-        let gap = rems(0.25).to_pixels(window.rem_size());
-        let width = if trigger_bounds.size.width > Pixels::ZERO {
-            trigger_bounds.size.width
-        } else {
-            rems(12.).to_pixels(window.rem_size())
-        };
-        let position = point(trigger_bounds.left(), trigger_bounds.bottom() + gap);
-        let close_out = state.clone();
-        let confirm = state.clone();
-        let cancel = state.clone();
-        let key_target = state.clone();
-
-        let rows = div()
-            .id("choice-options")
-            .role(accesskit::Role::ListBox)
-            .max_h(rems(14.))
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
-            .flex()
-            .flex_col()
-            .children(items.into_iter().enumerate().map(|(index, item)| {
-                let target = state.clone();
-                let hover = state.clone();
-                let is_cursor = cursor == Some(index);
-                let is_selected = selected == Some(index);
-                button(("choice-option", index), "", ButtonVariant::Secondary, cx)
-                    .accessibility_label(item.label.clone())
-                    .role(accesskit::Role::ListBoxOption)
-                    .focusable(false)
-                    .disabled(item.disabled)
-                    .w_full()
-                    .h(rems(1.75))
-                    .py(rems(0.))
-                    .px(rems(0.375))
-                    .gap(rems(0.375))
-                    .justify_start()
-                    .bg(if is_cursor {
-                        t.selected_fill()
-                    } else {
-                        t.background
-                    })
-                    .child(div().flex_1().min_w_0().truncate().child(item.label))
-                    .child(
-                        div()
-                            .w(rems(0.875))
-                            .flex_shrink_0()
-                            .when(is_selected, |mark| {
-                                mark.child(icon(IconName::Check).size(rems(0.875)))
-                            }),
-                    )
-                    .on_hover(move |hovered, window, cx| {
-                        if *hovered {
-                            hover.update(cx, |state, cx| {
-                                if !state.items[index].disabled {
-                                    state.cursor = Some(index);
-                                    cx.notify();
-                                    window.refresh();
-                                }
-                            });
-                        }
-                    })
-                    .on_click(move |_, window, cx| {
-                        target.update(cx, |state, cx| {
-                            state.cursor = Some(index);
-                            state.commit(window, cx);
-                        });
-                    })
-            }));
-
-        let panel = div()
-            .id("choice-popup")
-            .key_context("Choice")
-            .track_focus(&popup_focus)
-            .occlude()
-            .w(width)
-            .max_w(relative(1.))
-            .p(rems(0.375))
-            .border_1()
-            .rounded(corners.md)
-            .border_color(t.control_border())
-            .bg(t.background)
-            .text_color(t.foreground)
-            .font_family(t.mono_font.clone())
-            .text_size(rems(0.75))
-            .flex()
-            .flex_col()
-            .on_mouse_down_out(move |event, window, cx| {
-                if close_out.read(cx).trigger_bounds.contains(&event.position) {
-                    return;
-                }
-                close_out.update(cx, |state, cx| state.set_open(false, window, cx));
-            })
-            .on_action(move |_: &Confirm, window, cx| {
-                cx.stop_propagation();
-                confirm.update(cx, |state, cx| state.commit(window, cx));
-            })
-            .on_action(move |_: &Cancel, window, cx| {
-                cx.stop_propagation();
-                cancel.update(cx, |state, cx| state.set_open(false, window, cx));
-            })
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if !event.keystroke.modifiers.modified() {
-                    let key = event.keystroke.key.as_str();
-                    if matches!(key, "up" | "down" | "home" | "end" | "space") {
-                        key_target.update(cx, |state, cx| state.handle_key(key, window, cx));
-                        cx.stop_propagation();
-                    }
-                }
-            })
-            .child(rows);
-
-        deferred(
-            anchored()
-                .anchor(Anchor::TopLeft)
-                .position(position)
-                .snap_to_window_with_margin(px(4.))
-                .child(panel),
-        )
-        .with_priority(POPUP_PRIORITY)
-    });
-
-    let confirm_root = state.clone();
-    let cancel_root = state.clone();
-    let key_root = state.clone();
-
-    div()
-        .id(id)
-        .relative()
-        .w_full()
-        .key_context("Choice")
-        .aria_label(accessible_label)
-        .when(!disabled, |root| {
-            root.track_focus(&trigger_focus.tab_stop(true))
-        })
-        .capture_action(move |_: &Confirm, window, cx| {
-            if confirm_root.read(cx).disabled {
-                return;
-            }
-            cx.stop_propagation();
-            confirm_root.update(cx, |state, cx| state.handle_key("enter", window, cx));
-        })
-        .capture_action(move |_: &Cancel, window, cx| {
-            if cancel_root.read(cx).disabled {
-                return;
-            }
-            if cancel_root.read(cx).open {
-                cx.stop_propagation();
-                cancel_root.update(cx, |state, cx| state.handle_key("escape", window, cx));
-            }
-        })
-        .capture_key_down(move |event, window, cx| {
-            if !event.keystroke.modifiers.modified()
-                && matches!(
-                    event.keystroke.key.as_str(),
-                    "up" | "down" | "home" | "end" | "space"
-                )
-            {
-                key_root.update(cx, |state, cx| {
-                    state.handle_key(event.keystroke.key.as_str(), window, cx);
-                });
-                cx.stop_propagation();
-            }
-        })
-        .child(probe)
-        .child(trigger)
-        .children(popup)
-}
-
 fn next_enabled(enabled: &[usize], current: Option<usize>, key: &str) -> Option<usize> {
     if enabled.is_empty() {
         return None;
@@ -1091,7 +734,6 @@ pub struct SearchInputState {
     cursor: usize,
     placeholder: SharedString,
     focus_handle: FocusHandle,
-    last_bounds: Bounds<Pixels>,
 }
 
 impl EventEmitter<SearchInputEvent> for SearchInputState {}
@@ -1103,7 +745,6 @@ impl SearchInputState {
             cursor: 0,
             placeholder: placeholder.into(),
             focus_handle: cx.focus_handle(),
-            last_bounds: Bounds::default(),
         }
     }
 
@@ -1183,6 +824,46 @@ impl SearchInputState {
             self.text.replace_range(self.cursor..next, "");
             cx.notify();
         }
+    }
+
+    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let primary = if crate::look::MAC {
+            mods.platform
+        } else {
+            mods.control
+        };
+        match key {
+            "backspace" => self.backspace(cx),
+            "delete" => self.delete_forward(cx),
+            "left" => {
+                self.cursor = self.prev_grapheme(self.cursor);
+                cx.notify();
+            }
+            "right" => {
+                self.cursor = self.next_grapheme(self.cursor);
+                cx.notify();
+            }
+            "home" => {
+                self.cursor = 0;
+                cx.notify();
+            }
+            "end" => {
+                self.cursor = self.text.len();
+                cx.notify();
+            }
+            "enter" => cx.emit(SearchInputEvent::Submit),
+            "escape" => cx.emit(SearchInputEvent::Escape),
+            "v" if primary => {
+                if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.insert(&clip, cx);
+                }
+            }
+            "u" if primary => self.clear(cx),
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -1320,25 +1001,20 @@ fn text_input_with_icon(
     let t = cx.theme().clone();
     let corners = cx.corners();
     let id = id.into();
-    let entity = state.clone();
-    let focus = state.read(cx).focus_handle.clone();
+    let s = state.read(cx);
+    let focus = s.focus_handle.clone();
     let focused = focus.is_focused(window);
-    let text = state.read(cx).text.clone();
-    let cursor = state.read(cx).cursor.min(text.len());
-    let placeholder = state.read(cx).placeholder.clone();
-    let has_text = !text.is_empty();
-
-    let before = text[..cursor].to_string();
-    let after = text[cursor..].to_string();
-
+    let cursor = s.cursor.min(s.text.len());
+    let has_text = !s.text.is_empty();
+    let before = s.text[..cursor].to_owned();
+    let after = s.text[cursor..].to_owned();
+    let placeholder = s.placeholder.clone();
     let key_entity = state.clone();
     let clear_entity = state.clone();
     let click_focus = focus.clone();
 
     let input_hook = canvas(
-        move |bounds, _, cx| {
-            entity.update(cx, |s, _| s.last_bounds = bounds);
-        },
+        |_, _, _| {},
         move |bounds, _, window, cx| {
             let st = key_entity.clone();
             let fh = st.read(cx).focus_handle.clone();
@@ -1373,72 +1049,9 @@ fn text_input_with_icon(
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             click_focus.focus(window, cx);
         })
-        .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            let key = event.keystroke.key.as_str();
-            let mods = event.keystroke.modifiers;
-            let primary = if crate::look::MAC {
-                mods.platform
-            } else {
-                mods.control
-            };
-            match key {
-                "backspace" => {
-                    key_target.update(cx, |s, cx| s.backspace(cx));
-                    cx.stop_propagation();
-                }
-                "delete" => {
-                    key_target.update(cx, |s, cx| s.delete_forward(cx));
-                    cx.stop_propagation();
-                }
-                "left" => {
-                    key_target.update(cx, |s, cx| {
-                        s.cursor = s.prev_grapheme(s.cursor);
-                        cx.notify();
-                    });
-                    cx.stop_propagation();
-                }
-                "right" => {
-                    key_target.update(cx, |s, cx| {
-                        s.cursor = s.next_grapheme(s.cursor);
-                        cx.notify();
-                    });
-                    cx.stop_propagation();
-                }
-                "home" => {
-                    key_target.update(cx, |s, cx| {
-                        s.cursor = 0;
-                        cx.notify();
-                    });
-                    cx.stop_propagation();
-                }
-                "end" => {
-                    key_target.update(cx, |s, cx| {
-                        s.cursor = s.text.len();
-                        cx.notify();
-                    });
-                    cx.stop_propagation();
-                }
-                "enter" => {
-                    key_target.update(cx, |_, cx| cx.emit(SearchInputEvent::Submit));
-                    cx.stop_propagation();
-                }
-                "escape" => {
-                    key_target.update(cx, |_, cx| cx.emit(SearchInputEvent::Escape));
-                    cx.stop_propagation();
-                }
-                "v" if primary => {
-                    if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        key_target.update(cx, |s, cx| s.insert(&clip, cx));
-                    }
-                    cx.stop_propagation();
-                }
-                "u" if primary => {
-                    key_target.update(cx, |s, cx| s.clear(cx));
-                    cx.stop_propagation();
-                }
-                _ => {
-                    let _ = window;
-                }
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            if key_target.update(cx, |s, cx| s.handle_key(event, cx)) {
+                cx.stop_propagation();
             }
         })
         .child(input_hook)
@@ -1484,6 +1097,37 @@ fn text_input_with_icon(
         })
 }
 
+struct ScrollbarMetrics {
+    max_y: Pixels,
+    thumb_h: Pixels,
+    travel: Pixels,
+    current_y: Pixels,
+    thumb_top: Pixels,
+}
+
+impl ScrollbarMetrics {
+    fn compute(handle: &ScrollHandle, bounds: Bounds<Pixels>) -> Option<Self> {
+        let max_y = handle.max_offset().y;
+        let viewport_h = bounds.size.height;
+        if max_y <= Pixels::ZERO || viewport_h <= Pixels::ZERO {
+            return None;
+        }
+        let thumb_h = (viewport_h * (viewport_h / (viewport_h + max_y)))
+            .max(px(24.))
+            .min(viewport_h);
+        let travel = (viewport_h - thumb_h).max(px(1.));
+        let current_y = (-handle.offset().y).clamp(Pixels::ZERO, max_y);
+        let thumb_top = bounds.top() + travel * (current_y / max_y);
+        Some(Self {
+            max_y,
+            thumb_h,
+            travel,
+            current_y,
+            thumb_top,
+        })
+    }
+}
+
 pub fn scrollbar(
     id: impl Into<ElementId>,
     handle: &ScrollHandle,
@@ -1514,47 +1158,31 @@ pub fn scrollbar(
         .bottom_0()
         .w(track_w)
         .on_mouse_down(MouseButton::Left, move |event, _, cx| {
-            let max_y = handle_down.max_offset().y;
             let bounds = handle_down.bounds();
-            if max_y <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+            let Some(m) = ScrollbarMetrics::compute(&handle_down, bounds) else {
                 return;
-            }
-            let viewport_h = bounds.size.height;
-            let total_h = viewport_h + max_y;
-            let thumb_h = (viewport_h * (viewport_h / total_h))
-                .max(px(24.))
-                .min(viewport_h);
-            let travel = (viewport_h - thumb_h).max(px(1.));
-            let current_y = -handle_down.offset().y;
-            let ratio = (current_y / max_y).clamp(0., 1.);
-            let thumb_top = bounds.top() + travel * ratio;
-            if event.position.y >= thumb_top && event.position.y <= thumb_top + thumb_h {
-                drag_down.update(cx, |slot, _| *slot = Some((event.position.y, current_y)));
-            } else {
-                let target_top =
-                    (event.position.y - bounds.top() - thumb_h / 2.).clamp(Pixels::ZERO, travel);
-                let next_y = max_y * (target_top / travel);
-                handle_down.set_offset(point(handle_down.offset().x, -next_y));
-                drag_down.update(cx, |slot, _| *slot = Some((event.position.y, next_y)));
-            }
+            };
+            let next_y =
+                if event.position.y >= m.thumb_top && event.position.y <= m.thumb_top + m.thumb_h {
+                    m.current_y
+                } else {
+                    let target_top = (event.position.y - bounds.top() - m.thumb_h / 2.)
+                        .clamp(Pixels::ZERO, m.travel);
+                    let y = m.max_y * (target_top / m.travel);
+                    handle_down.set_offset(point(handle_down.offset().x, -y));
+                    y
+                };
+            drag_down.update(cx, |slot, _| *slot = Some((event.position.y, next_y)));
         })
         .on_mouse_move(move |event, _, cx| {
             let Some((start_y, start_scroll)) = *drag_move.read(cx) else {
                 return;
             };
-            let max_y = handle_move.max_offset().y;
-            let bounds = handle_move.bounds();
-            if max_y <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+            let Some(m) = ScrollbarMetrics::compute(&handle_move, handle_move.bounds()) else {
                 return;
-            }
-            let viewport_h = bounds.size.height;
-            let total_h = viewport_h + max_y;
-            let thumb_h = (viewport_h * (viewport_h / total_h))
-                .max(px(24.))
-                .min(viewport_h);
-            let travel = (viewport_h - thumb_h).max(px(1.));
-            let next_y = (start_scroll + max_y * ((event.position.y - start_y) / travel))
-                .clamp(Pixels::ZERO, max_y);
+            };
+            let next_y = (start_scroll + m.max_y * ((event.position.y - start_y) / m.travel))
+                .clamp(Pixels::ZERO, m.max_y);
             handle_move.set_offset(point(handle_move.offset().x, -next_y));
         })
         .on_mouse_up(MouseButton::Left, move |_, _, cx| {
@@ -1567,27 +1195,18 @@ pub fn scrollbar(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
-                    let max_y = handle_paint.max_offset().y;
-                    if max_y <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+                    let Some(m) = ScrollbarMetrics::compute(&handle_paint, bounds) else {
                         return;
-                    }
-                    let viewport_h = bounds.size.height;
-                    let total_h = viewport_h + max_y;
-                    let thumb_h = (viewport_h * (viewport_h / total_h))
-                        .max(px(24.))
-                        .min(viewport_h);
-                    let travel = (viewport_h - thumb_h).max(Pixels::ZERO);
-                    let current_y = (-handle_paint.offset().y).clamp(Pixels::ZERO, max_y);
-                    let thumb_top = bounds.top() + travel * (current_y / max_y);
+                    };
                     window.paint_quad(fill(bounds, t.normal_fill()));
                     let mut thumb = fill(
                         Bounds::new(
-                            point(bounds.left() + inset, thumb_top),
-                            size(thumb_w, thumb_h),
+                            point(bounds.left() + inset, m.thumb_top),
+                            size(thumb_w, m.thumb_h),
                         ),
                         t.foreground.opacity(0.35),
                     );
-                    thumb.corner_radii = pill.min(thumb_w / 2.).min(thumb_h / 2.).into();
+                    thumb.corner_radii = pill.min(thumb_w / 2.).min(m.thumb_h / 2.).into();
                     window.paint_quad(thumb);
                 },
             )

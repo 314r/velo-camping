@@ -1,7 +1,7 @@
 #[cfg(not(test))]
 use crate::watch::FolderWatcher;
 use crate::{config::home_dir, desktop, look::MAC};
-use gpui::{App, Global, Hsla, Pixels, Rgba, SharedString, Task, px, rgb};
+use gpui::{App, Global, Hsla, Pixels, Rgba, SharedString, Task, WindowAppearance, px, rgb};
 #[cfg(not(test))]
 use std::time::Duration;
 use std::{
@@ -112,10 +112,6 @@ impl ActiveTheme for App {
 pub fn init(cx: &mut App) {
     cx.set_global(Corners::default());
     cx.set_global(Theme::tokyo_night());
-    #[cfg(not(test))]
-    if !MAC {
-        follow_hyprland(cx);
-    }
 }
 
 pub fn set_corners(corners: Corners, cx: &mut App) {
@@ -173,6 +169,27 @@ impl Theme {
             success: rgb(0x526600).into(),
             mono_font: default_mono_font(),
         }
+    }
+
+    pub fn for_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::flexoki_light(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::tokyo_night(),
+        }
+    }
+
+    pub fn has_omarchy_theme() -> bool {
+        Self::has_omarchy_theme_in(&home_dir())
+    }
+
+    pub fn has_omarchy_theme_in(home: &Path) -> bool {
+        !home.as_os_str().is_empty()
+            && [
+                ".local/state/omarchy/current/theme/colors.toml",
+                ".config/omarchy/current/theme/colors.toml",
+            ]
+            .into_iter()
+            .any(|rel| home.join(rel).is_file())
     }
 
     pub fn normal_fill(&self) -> Hsla {
@@ -491,10 +508,8 @@ pub fn default_mono_font() -> SharedString {
         return "Menlo".into();
     }
     static FONT: OnceLock<SharedString> = OnceLock::new();
-    FONT.get_or_init(|| {
-        desktop::monospace_family().unwrap_or_else(|| "JetBrainsMono Nerd Font".into())
-    })
-    .clone()
+    FONT.get_or_init(|| desktop::monospace_family().unwrap_or_else(|| "monospace".into()))
+        .clone()
 }
 
 pub fn follow_hyprland(cx: &mut App) {
@@ -609,5 +624,56 @@ mod hyprland {
                 }
             })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_home(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("camping-theme-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn for_appearance_maps_light_and_dark() {
+        assert_eq!(
+            Theme::for_appearance(WindowAppearance::Light).appearance,
+            Appearance::Light
+        );
+        assert_eq!(
+            Theme::for_appearance(WindowAppearance::VibrantLight).appearance,
+            Appearance::Light
+        );
+        assert_eq!(
+            Theme::for_appearance(WindowAppearance::Dark).appearance,
+            Appearance::Dark
+        );
+        assert_eq!(
+            Theme::for_appearance(WindowAppearance::VibrantDark).appearance,
+            Appearance::Dark
+        );
+    }
+
+    #[test]
+    fn has_omarchy_theme_in_distinguishes_omarchy_from_vanilla_linux() {
+        let vanilla = temp_home("vanilla");
+        assert!(!Theme::has_omarchy_theme_in(&vanilla));
+
+        let theme_dir = vanilla.join(".local/state/omarchy/current/theme");
+        fs::create_dir_all(&theme_dir).unwrap();
+        assert!(!Theme::has_omarchy_theme_in(&vanilla));
+
+        fs::write(theme_dir.join("colors.toml"), "background = \"#1a1b26\"\n").unwrap();
+        assert!(Theme::has_omarchy_theme_in(&vanilla));
+
+        let _ = fs::remove_dir_all(&vanilla);
     }
 }

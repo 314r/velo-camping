@@ -124,11 +124,27 @@ pub fn init(cx: &mut App) {
 
 pub fn follow(cx: &mut App) {
     let paths = Paths::from_env();
-    let watcher = FolderWatcher::new(paths.folders().to_vec(), true);
+    let has_omarchy = paths.has_omarchy();
     let mut fonts = fonts_stamp(&paths);
     let mut desktop = Desktop::read(&paths);
+    if !has_omarchy {
+        desktop.text_scale = TextScale::new(cx.text_scale_factor()).unwrap_or_default();
+        cx.on_text_scale_factor_change(|cx| {
+            if let Some(scale) = TextScale::new(cx.text_scale_factor())
+                && cx.global::<Desktop>().text_scale != scale
+            {
+                cx.global_mut::<Desktop>().text_scale = scale;
+            }
+        })
+        .detach();
+    }
     cx.set_global(desktop.clone());
-    let mut watcher = match watcher {
+
+    let folders = paths.watched_folders();
+    if folders.is_empty() {
+        return;
+    }
+    let mut watcher = match FolderWatcher::new(folders, has_omarchy) {
         Ok(watcher) => watcher,
         Err(error) => {
             eprintln!("camping: can't watch the desktop's settings: {error}");
@@ -141,10 +157,12 @@ pub fn follow(cx: &mut App) {
                 .changed(|| cx.background_executor().timer(SETTLE))
                 .await;
             let paths = paths.clone();
-            let previous = desktop.clone();
+            let previous = cx.update(|cx| cx.global::<Desktop>().clone());
             let (next, next_fonts) = cx
                 .background_executor()
-                .spawn(async move { reread(&paths, &previous, fonts, monospace_family) })
+                .spawn(
+                    async move { reread(&paths, &previous, fonts, has_omarchy, monospace_family) },
+                )
                 .await;
             fonts = next_fonts;
             if next != desktop {
@@ -160,11 +178,16 @@ fn reread(
     paths: &Paths,
     previous: &Desktop,
     fonts: Option<FontsStamp>,
+    has_omarchy: bool,
     monospace: impl FnOnce() -> Option<SharedString>,
 ) -> (Desktop, Option<FontsStamp>) {
-    let mut next = Desktop {
-        font: previous.font.clone(),
-        ..Desktop::read(paths)
+    let mut next = if has_omarchy {
+        Desktop {
+            font: previous.font.clone(),
+            ..Desktop::read(paths)
+        }
+    } else {
+        previous.clone()
     };
     let stamp = fonts_stamp(paths);
     if stamp != fonts
@@ -245,14 +268,24 @@ impl Paths {
         .unwrap_or_default()
     }
 
-    fn folders(&self) -> [PathBuf; 5] {
-        [
-            self.toggles.clone(),
-            self.current.clone(),
-            self.theme(),
-            self.config.clone(),
-            self.fontconfig.clone(),
-        ]
+    fn has_omarchy(&self) -> bool {
+        self.current.exists() || self.config.exists() || self.toggles.exists()
+    }
+
+    fn watched_folders(&self) -> Vec<PathBuf> {
+        if self.has_omarchy() {
+            vec![
+                self.toggles.clone(),
+                self.current.clone(),
+                self.theme(),
+                self.config.clone(),
+                self.fontconfig.clone(),
+            ]
+        } else if self.fontconfig.is_dir() {
+            vec![self.fontconfig.clone()]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -264,4 +297,52 @@ fn text_scale_from(shell_toml: &str) -> Option<TextScale> {
         .as_float()
         .or_else(|| value.as_integer().map(|n| n as f64))? as f32;
     TextScale::new(size / OMARCHY_BASELINE_FONT_SIZE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    fn temp_home(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("camping-desktop-{name}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn vanilla_linux_home_skips_omarchy_watchers() {
+        let home = temp_home("vanilla");
+        let state = home.join(".local/state");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let paths = Paths::new(&home, &state);
+        assert!(!paths.has_omarchy());
+        assert!(paths.watched_folders().is_empty());
+        assert_eq!(paths.transparency(), Transparency::Opaque);
+
+        let fontconfig = home.join(".config/fontconfig");
+        fs::create_dir_all(&fontconfig).unwrap();
+        assert_eq!(paths.watched_folders(), vec![fontconfig]);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn omarchy_home_watches_omarchy_and_fontconfig_folders() {
+        let home = temp_home("omarchy");
+        let state = home.join(".local/state");
+        fs::create_dir_all(home.join(".local/state/omarchy/current")).unwrap();
+
+        let paths = Paths::new(&home, &state);
+        assert!(paths.has_omarchy());
+        assert_eq!(paths.watched_folders().len(), 5);
+
+        let _ = fs::remove_dir_all(&home);
+    }
 }

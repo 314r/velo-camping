@@ -5,8 +5,8 @@ use crate::{
     config::{Config, ThemeMode},
     desktop::{self, Desktop},
     look::MAC,
-    shortcuts::primary,
-    theme::ActiveTheme,
+    shortcuts::{self, primary},
+    theme::{ActiveTheme, Theme},
     title_bar::{self, BAR_HEIGHT, TitleBar},
     ui::{ButtonVariant, Cancel, MenuItem, button, focus_scope, menu, scrollbar},
 };
@@ -29,7 +29,21 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-const DESKTOP_THEME: &str = if MAC { "System" } else { "Omarchy" };
+fn desktop_theme_label() -> &'static str {
+    if MAC || !Theme::has_omarchy_theme() {
+        "System"
+    } else {
+        "Omarchy"
+    }
+}
+
+fn desktop_theme_help() -> &'static str {
+    if MAC || !Theme::has_omarchy_theme() {
+        "Follows your desktop Light / Dark appearance live, or pins Light / Dark."
+    } else {
+        "Follows the desktop Omarchy palette live, or pins Light / Dark."
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -116,6 +130,9 @@ impl SettingsWindow {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        window
+            .observe_button_layout_changed(|window, _| window.refresh())
+            .detach();
         Self {
             _subscription: cx.observe(&app, |_, _, cx| cx.notify()),
             app,
@@ -164,14 +181,17 @@ impl SettingsWindow {
             }))
         });
 
+        let left_win_controls = title_bar::client_controls_left("settings-win", window, cx);
         let header = div()
             .flex()
             .items_center()
+            .gap(rems(0.5))
             .h(rems(BAR_HEIGHT))
             .px(rems(0.75))
             .border_b_1()
             .border_color(divider)
             .when_some(self.title_bar.buttons_width(window), |el, w| el.pl(w))
+            .children(left_win_controls)
             .child(
                 div()
                     .text_size(rems(0.75))
@@ -219,7 +239,7 @@ impl SettingsWindow {
         match self.section {
             Section::Appearance => {
                 let themes = [
-                    ("theme-omarchy", DESKTOP_THEME, ThemeMode::Omarchy),
+                    ("theme-omarchy", desktop_theme_label(), ThemeMode::Omarchy),
                     ("theme-light", "Light", ThemeMode::Light),
                     ("theme-dark", "Dark", ThemeMode::Dark),
                 ]
@@ -245,16 +265,18 @@ impl SettingsWindow {
                     }))
                 });
 
+                let text_size_help =
+                    format!("Scales UI text across Camping ({}).", shortcuts::TEXT_SIZE);
                 body = body
                     .child(setting_group(
                         "Theme",
-                        "Follows the desktop Omarchy palette live, or pins Light / Dark.",
+                        desktop_theme_help(),
                         div().flex().gap(rems(0.5)).children(themes),
                         &t,
                     ))
                     .child(setting_group(
                         "Text size",
-                        "Scales UI text across Camping (Ctrl+Plus / Ctrl+Minus / Ctrl+0).",
+                        &text_size_help,
                         div()
                             .flex()
                             .items_center()
@@ -507,6 +529,7 @@ impl Render for SettingsWindow {
         }
 
         let body = self.section_body(cx);
+        let right_win_controls = title_bar::client_controls_right("settings-win", window, cx);
         let right = div()
             .flex()
             .flex_col()
@@ -519,8 +542,11 @@ impl Render for SettingsWindow {
                     div()
                         .flex()
                         .items_center()
+                        .justify_between()
+                        .gap(rems(0.5))
                         .h(rems(BAR_HEIGHT))
-                        .px(rems(1.25))
+                        .pl(rems(1.25))
+                        .pr(rems(0.75))
                         .border_b_1()
                         .border_color(t.divider())
                         .child(
@@ -529,7 +555,8 @@ impl Render for SettingsWindow {
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(t.bright)
                                 .child(self.section.title()),
-                        ),
+                        )
+                        .children(right_win_controls),
                 ),
             )
             .child(
@@ -548,7 +575,7 @@ impl Render for SettingsWindow {
                     .child(scrollbar("settings-scrollbar", &self.scroll, window, cx)),
             );
 
-        focus_scope("settings-scope")
+        let root = focus_scope("settings-scope")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .size_full()
@@ -558,6 +585,8 @@ impl Render for SettingsWindow {
             .on_action(|_: &Cancel, window, _| window.remove_window())
             .on_action(|_: &CloseSettings, window, _| window.remove_window())
             .child(self.sidebar(window, cx))
-            .child(right)
+            .child(right);
+
+        title_bar::frame_client_window(root, window, cx)
     }
 }

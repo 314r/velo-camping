@@ -125,21 +125,33 @@ pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
 
 #[cfg(not(test))]
 fn follow_desktop_theme(cx: &mut App) {
-    use gpui::WindowAppearance;
-    if !MAC {
+    if !MAC && Theme::has_omarchy_theme() {
         return Theme::follow_system(cx);
     }
-    match cx.window_appearance() {
-        WindowAppearance::Light | WindowAppearance::VibrantLight => {
-            Theme::flexoki_light().apply(cx);
-        }
-        WindowAppearance::Dark | WindowAppearance::VibrantDark => Theme::tokyo_night().apply(cx),
-    }
+    Theme::for_appearance(cx.window_appearance()).apply(cx);
 }
 
 #[cfg(test)]
 fn follow_desktop_theme(cx: &mut App) {
     Theme::system_or_default().apply(cx);
+}
+
+pub fn follow_window_appearance(app: &Entity<CampingApp>, window: &mut Window) {
+    let weak = app.downgrade();
+    window
+        .observe_window_appearance(move |_, cx| {
+            let follows = (MAC || !Theme::has_omarchy_theme())
+                && weak
+                    .upgrade()
+                    .is_some_and(|app| app.read(cx).config().theme == ThemeMode::Omarchy);
+            if follows {
+                apply_theme(ThemeMode::Omarchy, cx);
+            }
+        })
+        .detach();
+    window
+        .observe_button_layout_changed(|window, _| window.refresh())
+        .detach();
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1191,6 +1203,8 @@ impl CampingApp {
         }));
 
         let buttons_pad = self.title_bar.buttons_width(window);
+        let left_win_controls = title_bar::client_controls_left("main-win", window, cx);
+        let right_win_controls = title_bar::client_controls_right("main-win", window, cx);
 
         let header = div()
             .flex()
@@ -1209,6 +1223,7 @@ impl CampingApp {
                     .items_center()
                     .gap(rems(0.625))
                     .min_w_0()
+                    .children(left_win_controls)
                     .child(open_btn)
                     .children(track_summary),
             )
@@ -1221,7 +1236,11 @@ impl CampingApp {
                     .child(radius_menu)
                     .child(search_btn)
                     .children(refresh_btn)
-                    .child(export_menu),
+                    .child(export_menu)
+                    .when_some(right_win_controls, |row, controls| {
+                        row.child(div().w(px(1.)).h(rems(1.1)).mx(rems(0.125)).bg(t.divider()))
+                            .child(controls)
+                    }),
             );
 
         self.title_bar.drags(header)
@@ -2135,7 +2154,7 @@ impl Render for CampingApp {
             self.empty_state(cx).into_any_element()
         };
 
-        div()
+        let root = div()
             .id("camping-root")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -2218,7 +2237,9 @@ impl Render for CampingApp {
             .child(footer)
             .when(self.shortcuts_open, |root| {
                 root.child(self.shortcuts_dialog(cx))
-            })
+            });
+
+        title_bar::frame_client_window(root, window, cx)
     }
 }
 

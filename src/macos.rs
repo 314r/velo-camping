@@ -4,7 +4,6 @@ use crate::{
         FindCampsite, FitMap, IncreaseTextSize, NextCampsite, OpenGpx, OpenSettings,
         PreviousCampsite, Quit, RefreshData, ResetTextSize, ToggleShortcuts,
     },
-    config::ThemeMode,
     theme::{self, Appearance, Corners, Theme},
 };
 use gpui::{
@@ -36,18 +35,7 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-pub fn follow_appearance(app: &Entity<CampingApp>, window: &mut Window, cx: &mut App) {
-    let weak = app.downgrade();
-    window
-        .observe_window_appearance(move |_, cx| {
-            let follows = weak
-                .upgrade()
-                .is_some_and(|app| app.read(cx).config().theme == ThemeMode::Omarchy);
-            if follows {
-                app::apply_theme(ThemeMode::Omarchy, cx);
-            }
-        })
-        .detach();
+pub fn follow_accent(app: &Entity<CampingApp>, window: &mut Window, cx: &mut App) {
     app.update(cx, |_, cx| {
         cx.observe_window_activation(window, |this, window, cx| {
             let stale = window.is_window_active()

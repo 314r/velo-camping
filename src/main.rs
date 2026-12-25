@@ -64,8 +64,9 @@ fn main() {
                 window.set_window_title("Camping");
                 let view =
                     cx.new(|cx| CampingApp::new(config, initial_gpx, config_problem, window, cx));
+                app::follow_window_appearance(&view, window);
                 if MAC {
-                    macos::follow_appearance(&view, window, cx);
+                    macos::follow_accent(&view, window, cx);
                 }
                 view
             });

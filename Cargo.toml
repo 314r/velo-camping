@@ -1,0 +1,45 @@
+[package]
+name = "camping"
+version = "0.1.0"
+edition = "2024"
+description = "Find campsites along a GPX itinerary"
+license = "MIT"
+authors = ["Pierre Svaert (314r)"]
+
+[features]
+# What a Mac shows, its keys and its labels, on any system: `cargo test --features mac-look`.
+mac-look = []
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+roxmltree = "0.20"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+toml_edit = "0.22"
+notify = "7"
+async-channel = "2"
+unicode-segmentation = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSColor", "NSColorSpace", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+tempfile = "3"
+gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders", "test-support"] }
+
+[profile.dev]
+debug = "limited"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

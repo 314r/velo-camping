@@ -1,0 +1,6 @@
+#!/bin/sh
+# Builds the release binary, target/release/camping. Rust comes from mise.toml.
+set -eu
+
+cd "$(dirname "$0")/.."
+mise x -- cargo build --release --locked

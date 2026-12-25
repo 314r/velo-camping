@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs tests with Linux's look and then with macOS's look, plus clippy.
+set -eu
+
+cd "$(dirname "$0")/.."
+mise x -- cargo test "$@"
+mise x -- cargo test --features mac-look "$@"
+mise x -- cargo clippy --all-targets -- -D warnings

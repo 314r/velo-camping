@@ -1,0 +1,18 @@
+#!/bin/sh
+# Builds Camping and runs it against throwaway config/data/cache folders under
+# /tmp/camping-dev so it doesn't touch your real settings or caches.
+set -eu
+
+cd "$(dirname "$0")/.."
+dev=/tmp/camping-dev
+
+mise x -- cargo build
+
+mkdir -p "$dev/config" "$dev/data" "$dev/cache"
+ln -sfn "${XDG_CONFIG_HOME:-$HOME/.config}/fontconfig" "$dev/config/fontconfig"
+ln -sfn "${XDG_DATA_HOME:-$HOME/.local/share}/fonts" "$dev/data/fonts"
+
+XDG_CONFIG_HOME="$dev/config" \
+XDG_DATA_HOME="$dev/data" \
+XDG_CACHE_HOME="$dev/cache" \
+exec target/debug/camping "$@"

@@ -78,6 +78,14 @@ impl<R: Read> Read for CountingReader<R> {
 
 pub fn sync_datatourisme(
     dest_path: &Path,
+    on_progress: impl FnMut(SyncProgress),
+) -> Result<DataTourismeCache, String> {
+    sync_datatourisme_from_url(DATATOURISME_URL, dest_path, on_progress)
+}
+
+pub(crate) fn sync_datatourisme_from_url(
+    url: &str,
+    dest_path: &Path,
     mut on_progress: impl FnMut(SyncProgress),
 ) -> Result<DataTourismeCache, String> {
     let agent = ureq::Agent::config_builder()
@@ -88,7 +96,7 @@ pub fn sync_datatourisme(
         .new_agent();
 
     let response = agent
-        .get(DATATOURISME_URL)
+        .get(url)
         .call()
         .map_err(|err| format!("DATAtourisme download failed: {err}"))?;
 

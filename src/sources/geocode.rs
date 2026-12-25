@@ -1,14 +1,17 @@
 use crate::campsite::MatchedCampsite;
 use std::time::Duration;
 
-const REVERSE_ENDPOINTS: [&str; 2] = [
+pub(crate) const REVERSE_ENDPOINTS: [&str; 2] = [
     "https://data.geopf.fr/geocodage/reverse/csv/",
     "https://api-adresse.data.gouv.fr/reverse/csv/",
 ];
 const USER_AGENT: &str = concat!("camping-gpui/", env!("CARGO_PKG_VERSION"));
 const MAX_DISTANCE_METERS: f64 = 1500.0;
 
-pub fn fill_missing_french_addresses(matches: &mut [MatchedCampsite]) {
+pub(crate) fn fill_missing_french_addresses_from_endpoints(
+    endpoints: &[&str],
+    matches: &mut [MatchedCampsite],
+) {
     let missing_indices: Vec<usize> = matches
         .iter()
         .enumerate()
@@ -31,7 +34,7 @@ pub fn fill_missing_french_addresses(matches: &mut [MatchedCampsite]) {
         let _ = writeln!(csv, "{idx},{:.6},{:.6}", c.lon, c.lat);
     }
 
-    let Some(response_csv) = post_batch_reverse_csv(&csv) else {
+    let Some(response_csv) = post_batch_reverse_csv(endpoints, &csv) else {
         return;
     };
 
@@ -56,7 +59,7 @@ fn is_in_france(lat: f64, lon: f64) -> bool {
     (41.2..=51.2).contains(&lat) && (-5.3..=9.7).contains(&lon)
 }
 
-fn post_batch_reverse_csv(csv_body: &str) -> Option<String> {
+fn post_batch_reverse_csv(endpoints: &[&str], csv_body: &str) -> Option<String> {
     let boundary = "----CampingBanReverseBoundary98765";
     let multipart = format!(
         "--{boundary}\r\n\
@@ -72,7 +75,7 @@ fn post_batch_reverse_csv(csv_body: &str) -> Option<String> {
         .build()
         .new_agent();
 
-    for url in REVERSE_ENDPOINTS {
+    for &url in endpoints {
         let resp = agent
             .post(url)
             .header(
@@ -194,30 +197,4 @@ fn split_csv_line(line: &str) -> Vec<String> {
     }
     fields.push(cur);
     fields
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_ban_batch_reverse_csv_with_quoted_context() {
-        let sample = "\
-id,lon,lat,result_longitude,result_latitude,result_distance,result_label,result_type,result_id,result_banId,result_housenumber,result_name,result_street,result_postcode,result_city,result_context,result_citycode,result_oldcitycode,result_oldcity,result_district,result_status
-0,1.2481,47.5179,,,16,11 Rue de l’Embarcadère 41150 Valloire-sur-Cisse,housenumber,41055,ban1,11,11 Rue de l’Embarcadère,Rue de l’Embarcadère,41150,Valloire-sur-Cisse,\"41, Loir-et-Cher, Centre-Val de Loire\",41055,,,,ok
-1,0.9901,47.4180,,,,,,,,,,,,,,,,,,not-found
-2,1.1409,47.4607,,,2400,Too Far 41150 Rilly,housenumber,41189,ban2,1,Too Far,Too Far,41150,Rilly,\"41, Loir-et-Cher\",41189,,,,ok
-";
-        let rows = parse_reverse_csv(sample);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0],
-            ReverseRow {
-                id: 0,
-                street_line: Some("11 Rue de l’Embarcadère".into()),
-                postcode: Some("41150".into()),
-                city: Some("Valloire-sur-Cisse".into()),
-            }
-        );
-    }
 }

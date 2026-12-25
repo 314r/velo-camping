@@ -186,19 +186,7 @@ fn today_month_day() -> MonthDay {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    civil_month_day_from_days(secs.div_euclid(86_400))
-}
-
-fn civil_month_day_from_days(z: i64) -> MonthDay {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
-    MonthDay::new(month, day).expect("valid Gregorian calendar date")
+    MonthDay::from_unix_days(secs.div_euclid(86_400))
 }
 
 #[derive(Clone, Debug)]
@@ -2392,24 +2380,13 @@ mod tests {
     }
 
     #[test]
-    fn civil_month_day_handles_known_dates() {
-        assert_eq!(civil_month_day_from_days(0), MonthDay::new(1, 1).unwrap());
-        assert_eq!(
-            civil_month_day_from_days(20_812),
-            MonthDay::new(12, 25).unwrap()
-        );
-    }
-
-    #[test]
-    #[ignore = "renders headless GPUI screenshots; set CAMPING_SCREENSHOTS to a directory"]
-    fn screenshots() {
+    fn renders_map_markers_trace_full_width_dividers_and_export_menu() {
         use gpui::{AnyWindowHandle, AppContext as _, HeadlessAppContext, size};
 
-        let out = PathBuf::from(
-            std::env::var_os("CAMPING_SCREENSHOTS")
-                .expect("set CAMPING_SCREENSHOTS to an output folder"),
-        );
-        fs::create_dir_all(&out).unwrap();
+        let out = std::env::var_os("CAMPING_SCREENSHOTS").map(PathBuf::from);
+        if let Some(dir) = &out {
+            fs::create_dir_all(dir).unwrap();
+        }
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::for_test(dir.path());
         config.show_map_tiles = true;
@@ -2485,21 +2462,21 @@ mod tests {
             },
             Campsite {
                 id: "3".into(),
-                name: "Camping Municipal".into(),
+                name: "Camp".into(),
                 lat: 47.4607,
                 lon: 1.1409,
                 phone: None,
                 email: None,
                 website: None,
                 address: None,
-                postcode: Some("37530".into()),
-                city: Some("Mosnes".into()),
+                postcode: None,
+                city: None,
                 stars: None,
                 municipal: true,
                 tents: Some(true),
                 campervan_only: false,
-                opening_hours: Some("Year-round".into()),
-                opening_periods: vec![OpeningPeriod::year_round()],
+                opening_hours: None,
+                opening_periods: Vec::new(),
                 source: DataSource::Osm,
                 osm_url: None,
             },
@@ -2554,7 +2531,67 @@ mod tests {
             })
             .unwrap();
         let img = cx.capture_screenshot(any_window).unwrap();
-        img.save(out.join("01-map-and-list.png")).unwrap();
+        if let Some(dir) = &out {
+            img.save(dir.join("01-map-and-list.png")).unwrap();
+        }
+
+        let (img_w, img_h) = img.dimensions();
+        let sx = |pt: u32| pt * img_w / 1180;
+        let sy = |pt: u32| pt * img_h / 780;
+        let area_scale = ((img_w / 1180).max(1) * (img_h / 780).max(1)) as usize;
+
+        let (mut blue_pins, mut green_pins, mut amber_pins, mut red_trace) = (0usize, 0, 0, 0);
+        for y in sy(115)..sy(560) {
+            for x in sx(365)..sx(1175) {
+                let [r, g, b, _] = img.get_pixel(x, y).0;
+                if b > 185 && b > r.saturating_add(80) && g < 145 {
+                    blue_pins += 1;
+                } else if g > 130 && g > r.saturating_add(45) && g > b.saturating_add(25) {
+                    green_pins += 1;
+                } else if r > 180 && (85..=155).contains(&g) && b < 45 {
+                    amber_pins += 1;
+                } else if r > 190 && g < 65 && b < 105 {
+                    red_trace += 1;
+                }
+            }
+        }
+        assert!(
+            blue_pins >= 80 * area_scale
+                && green_pins >= 150 * area_scale
+                && amber_pins >= 40 * area_scale,
+            "campsite markers must render visibly on top of map tiles (blue={blue_pins}, green={green_pins}, amber={amber_pins}, scale={area_scale})"
+        );
+        assert!(
+            red_trace >= 400 * area_scale,
+            "GPX trace core must render with high contrast on map (red_trace={red_trace}, scale={area_scale})"
+        );
+
+        let left_x = sx(20);
+        let right_x = sx(320);
+        let step_above = sy(6).max(3);
+        let mut divider_ys = Vec::new();
+        for y in sy(120)..sy(480) {
+            let left = img.get_pixel(left_x, y).0;
+            let right = img.get_pixel(right_x, y).0;
+            let above_left = img.get_pixel(left_x, y - step_above).0;
+            let above_right = img.get_pixel(right_x, y - step_above).0;
+            let luma = |p: [u8; 4]| u16::from(p[0]) + u16::from(p[1]) + u16::from(p[2]);
+            if luma(left) >= luma(above_left) + 12
+                && luma(right) >= luma(above_right) + 12
+                && left == right
+                && divider_ys
+                    .last()
+                    .is_none_or(|&prev: &u32| y > prev + sy(20))
+            {
+                divider_ys.push(y);
+            }
+        }
+        assert!(
+            divider_ys.len() >= 5,
+            "every left-pane row separator must span the full sidebar width (found {} at {:?})",
+            divider_ys.len(),
+            divider_ys
+        );
 
         window
             .update(&mut cx, |app, _, cx| {
@@ -2563,7 +2600,27 @@ mod tests {
             })
             .unwrap();
         let menu_img = cx.capture_screenshot(any_window).unwrap();
-        menu_img.save(out.join("02-export-menu.png")).unwrap();
+        if let Some(dir) = &out {
+            menu_img.save(dir.join("02-export-menu.png")).unwrap();
+        }
+
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
+        for y in sy(40)..sy(340) {
+            for x in sx(780)..sx(1178) {
+                if img.get_pixel(x, y) != menu_img.get_pixel(x, y) {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let popup_w_pt = max_x.saturating_sub(min_x) * 1180 / img_w;
+        let popup_h_pt = max_y.saturating_sub(min_y) * 780 / img_h;
+        assert!(
+            popup_w_pt >= 220 && (140..=195).contains(&popup_h_pt),
+            "export popover menu must size to fit single-line labels cleanly (w={popup_w_pt}pt, h={popup_h_pt}pt)"
+        );
     }
 
     #[gpui::test]

@@ -66,6 +66,18 @@ impl MonthDay {
         self.day
     }
 
+    pub fn from_unix_days(days: i64) -> Self {
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+        Self::new(month, day).expect("valid Gregorian calendar date")
+    }
+
     fn ordinal(self) -> u16 {
         day_of_year(self.month, self.day)
     }
@@ -968,6 +980,9 @@ mod tests {
 
         assert_eq!(parse_user_day_month("15/06"), Some(md(6, 15)));
         assert_eq!(parse_user_day_month("31/02"), None);
+        assert_eq!(MonthDay::from_unix_days(0), md(1, 1));
+        assert_eq!(MonthDay::from_unix_days(19_782), md(2, 29));
+        assert_eq!(MonthDay::from_unix_days(20_812), md(12, 25));
 
         let invalid_json = r#"{"start_month":13,"start_day":1,"end_month":10,"end_day":1}"#;
         assert!(serde_json::from_str::<OpeningPeriod>(invalid_json).is_err());

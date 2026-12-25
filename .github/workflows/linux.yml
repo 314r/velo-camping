@@ -24,7 +24,7 @@ jobs:
       - name: Install GPUI system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev
+          sudo apt-get install -y libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev mesa-vulkan-drivers
       - uses: jdx/mise-action@v2
       - uses: actions/cache@v4
         with:

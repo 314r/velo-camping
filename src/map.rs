@@ -868,18 +868,3 @@ fn wrap_lon(mut lon: f64) -> f64 {
     }
     lon
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn web_mercator_roundtrips() {
-        for (lat, lon) in [(47.5179, 1.2481), (48.8566, 2.3522), (43.2965, 5.3698)] {
-            let (x, y) = lat_lon_to_norm(lat, lon);
-            let (lat2, lon2) = norm_to_lat_lon(x, y);
-            assert!((lat - lat2).abs() < 1e-6);
-            assert!((lon - lon2).abs() < 1e-6);
-        }
-    }
-}

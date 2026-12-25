@@ -1,6 +1,8 @@
 Mistake: omitting .w_full() on uniform_list rows shrank left-pane campsite rows to text width and truncated bottom separators
 Run: tools/lint
 Says: omits .w_full()
+Run: mise x -- cargo test renders_map_markers_trace_full_width_dividers_and_export_menu
+Says: every left-pane row separator must span the full sidebar width
 
 diff --git a/src/app.rs b/src/app.rs
 index 0000000..1111111 100644

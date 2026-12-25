@@ -15,7 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const OVERPASS_ENDPOINTS: [&str; 2] = [
+pub(crate) const OVERPASS_ENDPOINTS: [&str; 2] = [
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
 ];
@@ -34,7 +34,8 @@ struct CachedOverpass {
     campsites: Vec<Campsite>,
 }
 
-pub fn fetch_corridor(
+pub(crate) fn fetch_corridor_from_endpoints(
+    endpoints: &[&str],
     track: &GpxTrack,
     radius: RadiusKm,
     cache_dir: &Path,
@@ -64,7 +65,7 @@ pub fn fetch_corridor(
     let mut all = Vec::new();
     for chunk in chunks {
         let query = build_query(&chunk, query_radius_m);
-        let body = execute_overpass(&agent, &query)?;
+        let body = execute_overpass(endpoints, &agent, &query)?;
         let parsed = parse_overpass_json(&body)?;
         all.extend(parsed);
     }
@@ -95,9 +96,13 @@ fn build_query(coords: &[(f64, f64)], radius_m: u32) -> String {
     )
 }
 
-fn execute_overpass(agent: &ureq::Agent, query: &str) -> Result<String, String> {
+fn execute_overpass(
+    endpoints: &[&str],
+    agent: &ureq::Agent,
+    query: &str,
+) -> Result<String, String> {
     let mut last_err = String::new();
-    for endpoint in OVERPASS_ENDPOINTS {
+    for &endpoint in endpoints {
         let resp = agent
             .post(endpoint)
             .header("Accept", "application/json")

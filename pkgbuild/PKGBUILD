@@ -1,0 +1,26 @@
+# Built from this checkout rather than a release tarball. Keep pkgver in step with
+# Cargo.toml.
+pkgname=camping
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Trouver les campings le long d'un itinéraire GPX"
+arch=('x86_64')
+url='https://github.com/314r/velo-camping'
+license=('MIT')
+depends=('libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'vulkan-icd-loader' 'fontconfig' 'xdg-desktop-portal')
+options=('!lto' '!debug')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  ./bin/build
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 target/release/camping "$pkgdir/usr/bin/camping"
+  install -Dm644 LICENSE THIRD-PARTY-LICENSES.txt -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 assets/camping.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/camping.svg"
+  install -Dm644 assets/camping.desktop "$pkgdir/usr/share/applications/camping.desktop"
+}

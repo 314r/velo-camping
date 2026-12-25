@@ -1,6 +1,10 @@
 #!/bin/sh
-# Builds the release binary, target/release/camping. Rust comes from mise.toml.
+# Builds the release binary, target/release/camping. Uses mise.toml when mise is installed.
 set -eu
 
 cd "$(dirname "$0")/.."
-mise x -- cargo build --release --locked
+if command -v mise >/dev/null 2>&1; then
+    mise x -- cargo build --release --locked
+else
+    cargo build --release --locked
+fi

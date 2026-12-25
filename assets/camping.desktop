@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Vélo Camping
+GenericName=Campsite Finder
+Comment=Trouver les campings le long d'un itinéraire GPX
+Exec=camping %F
+Icon=camping
+Terminal=false
+Categories=Utility;Maps;
+Keywords=velo;camping;gpx;voyage;itineraire;cyclotourisme;
+MimeType=application/gpx+xml;
+StartupWMClass=camping

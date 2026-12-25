@@ -5,6 +5,7 @@ edition = "2024"
 description = "Find campsites along a GPX itinerary"
 license = "MIT"
 authors = ["Pierre Svaert (314r)"]
+repository = "https://github.com/314r/velo-camping"
 
 [features]
 # What a Mac shows, its keys and its labels, on any system: `cargo test --features mac-look`.

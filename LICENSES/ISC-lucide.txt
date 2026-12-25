@@ -18,7 +18,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 The following Lucide icons are derived from the Feather project:
 
-alert-circle, check, chevron-down, chevron-up, copy, database, download, external-link, folder, globe, info, map-pin, maximize-2, palette, phone, plus, refresh-cw, search, settings, sliders-horizontal, x, zoom-in, zoom-out
+alert-circle, calendar, check, chevron-down, copy, database, download, external-link, folder, globe, info, map-pin, maximize-2, minus, phone, refresh-cw, search, settings, sliders-horizontal, square, x, zoom-in, zoom-out
 
 The MIT License (MIT) (for the icons listed above)
 

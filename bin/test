@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs repository lints, tests with Linux's look and macOS's look, plus clippy.
+# Runs repository lints, tests with Linux's look and macOS's look, clippy,
+# and the third-party license check (bin/licenses rewrites THIRD-PARTY-LICENSES.txt).
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -7,3 +8,5 @@ tools/lint
 mise x -- cargo test "$@"
 mise x -- cargo test --features mac-look "$@"
 mise x -- cargo clippy "$@" --all-targets -- -D warnings
+mise x -- cargo clippy "$@" --all-targets --features mac-look -- -D warnings
+mise x -- python3 tools/third-party-licenses --check

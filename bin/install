@@ -1,0 +1,51 @@
+#!/bin/sh
+# Builds Vélo Camping and installs it with its icon and desktop entry. Run it again to update.
+#
+# On Arch Linux / Omarchy (when makepkg is installed), builds and installs a pacman package.
+# On Ubuntu and other Linux distributions, installs under ~/.local (no sudo needed).
+set -eu
+
+cd "$(dirname "$0")/.."
+
+if [ "$(uname -s)" = Linux ] && [ -f /etc/arch-release ] && command -v makepkg >/dev/null; then
+    cd pkgbuild
+    makepkg -fsi "$@"
+
+    data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    rm -f "$HOME/.local/bin/camping" \
+        "$data/applications/camping.desktop" \
+        "$data/icons/hicolor/scalable/apps/camping.svg"
+    if command -v update-desktop-database >/dev/null && [ -d "$data/applications" ]; then
+        update-desktop-database "$data/applications"
+    fi
+    echo "Installed. Open Vélo Camping from your launcher, or run: camping"
+    exit
+fi
+
+./bin/build
+
+bin_dir="$HOME/.local/bin"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+app_dir="$data_dir/applications"
+icon_dir="$data_dir/icons/hicolor/scalable/apps"
+license_dir="$data_dir/licenses/camping"
+
+install -Dm755 target/release/camping "$bin_dir/camping"
+install -Dm644 assets/camping.svg "$icon_dir/camping.svg"
+install -Dm644 LICENSE THIRD-PARTY-LICENSES.txt -t "$license_dir"
+mkdir -p "$app_dir"
+sed "s|^Exec=camping|Exec=$bin_dir/camping|" assets/camping.desktop >"$app_dir/camping.desktop"
+chmod 644 "$app_dir/camping.desktop"
+
+if command -v update-desktop-database >/dev/null; then
+    update-desktop-database "$app_dir" 2>/dev/null || true
+fi
+if command -v gtk-update-icon-cache >/dev/null; then
+    gtk-update-icon-cache -f -t "$data_dir/icons/hicolor" 2>/dev/null || true
+fi
+
+echo "Installed to $bin_dir/camping (icon and desktop entry in $data_dir)."
+case ":${PATH:-}:" in
+    *":$bin_dir:"*) ;;
+    *) echo "Note: add $bin_dir to your PATH to launch 'camping' from a terminal." ;;
+esac

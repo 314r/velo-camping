@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Checks QueryCoherence.tla with TLC and verifies the covered Rust code has not drifted.
+
+    verify/check                   run promise + all mistake replays + drift check
+    verify/check --drift           check only whether covered Rust functions changed
+    verify/check --trace CASE RULE print the shortest counterexample in the code's words
+    verify/check --config CASE     print the TLC config for CASE (for /statechart)
+    verify/check --confirm         update fingerprints in verify/README.md after confirming
+
+Exit status: 0 when all holds and matches, 1 when a rule breaks or a mistake passes,
+2 when covered Rust code changed since it was last confirmed.
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path(
+    subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+)
+
+JAVA = "java@temurin-25.0.5.1+2.0.LTS"
+TLC_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+
+RULES = {
+    "DisplayedMatchesCurrentParams": "Displayed campsites always match the currently selected track, radius, and campervan toggle.",
+    "NoStaleOverwrite": "A slow or superseded background query never overwrites newer displayed campsites.",
+    "RefreshNotLostToDtSync": "A finishing DATAtourisme sync never downgrades an in-flight manual Refresh to a cached read.",
+    "LoadingMatchesActiveTask": "The loading state stays true only while the active query task is running; stale failures never clear it.",
+    "IdleDisplaysLatestDt": "When idle after a successful query, displayed campsites include the latest synced DATAtourisme data.",
+}
+ALSO = ["TypeOK"]
+
+
+def case(breaks=(), broken=None, past=None, tracks=2, radii=2, max_id=4, max_dt_ver=2):
+    return {
+        "breaks": list(breaks),
+        "broken": broken,
+        "past": past,
+        "tracks": tracks,
+        "radii": radii,
+        "max_id": max_id,
+        "max_dt_ver": max_dt_ver,
+    }
+
+
+CASES = {
+    "promise": case(tracks=2, radii=2, max_id=4, max_dt_ver=2),
+    # Real async races present in ca61a5f before QueryTracker (c15e116).
+    "mistake-dt-sync-downgrades-refresh": case(
+        ["RefreshNotLostToDtSync"],
+        broken="dt-sync-downgrades-refresh",
+        past="c15e116",
+        tracks=1,
+        radii=1,
+        max_id=3,
+        max_dt_ver=1,
+    ),
+    "mistake-failed-radius-keeps-stale-matches": case(
+        ["DisplayedMatchesCurrentParams"],
+        broken="failed-radius-keeps-stale-matches",
+        past="c15e116",
+        tracks=1,
+        radii=2,
+        max_id=3,
+        max_dt_ver=1,
+    ),
+    # Additional regression replays covering the remaining invariants.
+    "mistake-stale-gen-overwrites-results": case(
+        ["NoStaleOverwrite"],
+        broken="stale-gen-overwrites-results",
+        tracks=2,
+        radii=1,
+        max_id=3,
+        max_dt_ver=1,
+    ),
+    "mistake-stale-gen-clears-loading": case(
+        ["LoadingMatchesActiveTask"],
+        broken="stale-gen-clears-loading",
+        tracks=2,
+        radii=1,
+        max_id=3,
+        max_dt_ver=1,
+    ),
+    "mistake-dt-sync-skips-requery": case(
+        ["IdleDisplaysLatestDt"],
+        broken="dt-sync-skips-requery",
+        tracks=1,
+        radii=1,
+        max_id=2,
+        max_dt_ver=1,
+    ),
+}
+
+
+def tlc_jar():
+    jar = ROOT / "target/verify/tla2tools-1.7.4.jar"
+    if not jar.exists():
+        print(f"Downloading TLC to {jar.relative_to(ROOT)}", file=sys.stderr)
+        jar.parent.mkdir(parents=True, exist_ok=True)
+        part = jar.with_suffix(".part")
+        urllib.request.urlretrieve(TLC_URL, part)
+        part.rename(jar)
+    if hashlib.sha256(jar.read_bytes()).hexdigest() != TLC_SHA256:
+        sys.exit(f"{jar} does not match expected SHA-256. Delete it and re-run verify/check.")
+    return jar
+
+
+def config_of(settings, rules):
+    broken = f'{{"{settings["broken"]}"}}' if settings["broken"] else "{}"
+    tracks = ", ".join(f'"t{i + 1}"' for i in range(settings["tracks"]))
+    radii = ", ".join(str(5 * (i + 1)) for i in range(settings["radii"]))
+    return "\n".join(
+        [
+            "SPECIFICATION Spec",
+            "CHECK_DEADLOCK FALSE",
+            "CONSTANTS",
+            f"  Tracks = {{{tracks}}}",
+            f"  Radii = {{{radii}}}",
+            f"  MaxId = {settings['max_id']}",
+            f"  MaxDtVer = {settings['max_dt_ver']}",
+            "  None = None",
+            f"  Broken = {broken}",
+            "INVARIANTS " + " ".join(rules),
+            "",
+        ]
+    )
+
+
+def tlc(jar, settings, rules, workers="auto", coverage=False):
+    with tempfile.TemporaryDirectory(prefix="query-coherence-") as work:
+        work = Path(work)
+        (work / "QueryCoherence.tla").write_text((HERE / "QueryCoherence.tla").read_text())
+        (work / "run.cfg").write_text(config_of(settings, rules))
+        command = [
+            "mise",
+            "exec",
+            JAVA,
+            "--",
+            "java",
+            "-XX:+UseParallelGC",
+            f"-Djava.io.tmpdir={work}",
+            "-cp",
+            str(jar),
+            "tlc2.TLC",
+            "-workers",
+            str(workers),
+            "-metadir",
+            str(work / "states"),
+            "-config",
+            "run.cfg",
+        ]
+        if coverage:
+            command += ["-coverage", "1"]
+        ran = subprocess.run(
+            command + ["QueryCoherence.tla"],
+            cwd=work,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+    found = re.search(r"Invariant (\w+) is violated", ran.stdout)
+    if not found and "No error has been found" not in ran.stdout:
+        sys.exit(f"TLC failed:\n{ran.stdout[-3000:]}")
+    return (found.group(1) if found else None), ran.stdout
+
+
+def states(output):
+    found = re.findall(r"([\d,]+) distinct states found", output)
+    return found[-1] if found else "?"
+
+
+def parse_trace(output):
+    steps = []
+    for block in re.split(r"\nState \d+: ", output)[1:]:
+        head, _, rest = block.partition("\n")
+        action = re.match(r"<(\w+)", head).group(1)
+        values = {
+            name: " ".join(value.split())
+            for name, value in re.findall(
+                r"/\\ (\w+) = (.*?)(?=\n/\\ |\Z)", rest.split("\n\n")[0], re.S
+            )
+        }
+        steps.append((action, values))
+    return steps
+
+
+def told(action, values):
+    return {
+        "Init": f"App starts idle (radius={values.get('cfg_radius')} km, dt_version={values.get('dt_version')}).",
+        "OpenGpx": f"open_gpx_path starts query (current_params={values.get('current_params')}, active={values.get('active')}).",
+        "ChangeRadius": f"set_radius changes corridor to {values.get('cfg_radius')} km (displayed={values.get('displayed')}, active={values.get('active')}).",
+        "ToggleCampervan": f"set_exclude_campervan_only flips filter to {values.get('cfg_exclude_cc')} (displayed={values.get('displayed')}).",
+        "ManualRefresh": f"run_corridor_query(true) requests fresh Overpass data (active={values.get('active')}).",
+        "StartDtSync": "start_datatourisme_sync starts background DATAtourisme download.",
+        "FinishDtSync": f"finish_dt_sync updates dt_version to {values.get('dt_version')} (active={values.get('active')}).",
+        "FailDtSync": "fail_dt_sync clears dt_syncing after download error.",
+        "FinishQuery": f"finish_query receives a background task result (displayed={values.get('displayed')}, active={values.get('active')}).",
+        "FailQuery": f"fail_query receives a background task error (displayed={values.get('displayed')}, active={values.get('active')}).",
+    }.get(action, action)
+
+
+def tell(output):
+    for number, (action, values) in enumerate(parse_trace(output), 1):
+        name = "Init" if action == "Initial" else action
+        print(f"  {number:2}. [{name}] {told(name, values)}")
+
+
+TABLE = HERE / "README.md"
+ROW = re.compile(r"^\| `(src/\S+?)` \| `(\w+)` \| (.*?) \| `(\w*)` \|$", re.M)
+
+
+def without_comments(code):
+    return "\n".join(
+        line.rstrip() for line in code.splitlines() if not line.lstrip().startswith("//")
+    )
+
+
+def fingerprint(code):
+    return hashlib.sha256(without_comments(code).encode()).hexdigest()[:12]
+
+
+def functions(source):
+    source = re.split(r"\n#\[cfg\(test\)\]\n(?:pub(?:\(crate\))? )?mod tests \{", source)[0]
+    source = re.sub(r"\n#\[cfg\(test\)\]\nimpl .*?\n}\n", "\n", source, flags=re.S)
+    found = {}
+    for match in re.finditer(
+        r"^( *)(?:pub(?:\([a-z]+\))? )?(?:async )?fn (\w+)\b.*?^\1}$",
+        source,
+        re.M | re.S,
+    ):
+        found.setdefault(match.group(2), match.group(0))
+    return found
+
+
+TOUCHES = {
+    "src/query.rs": r"self\.phase|self\.current_params|self\.displayed_params|self\.displayed_dt_version"
+    r"|self\.dt_version|self\.dt_syncing|self\.next_id|QueryPhase::",
+    "src/app.rs": r"self\.query\.|app\.query\.|run_corridor_query|spawn_query_task"
+    r"|start_datatourisme_sync|datatourisme_campsites|all_matches\.(?:clear|push)|all_matches\s*=",
+}
+
+
+def drift():
+    messages, known = [], {}
+    now = {path: functions((ROOT / path).read_text()) for path in TOUCHES}
+    for path, name, what, confirmed in ROW.findall(TABLE.read_text()):
+        known.setdefault(path, set()).add(name)
+        if name not in now[path]:
+            messages.append(f"{path}: {name} is gone")
+        elif fingerprint(now[path][name]) != confirmed and not what.startswith("Left out"):
+            messages.append(f"{path}: {name} changed")
+    for path, pattern in TOUCHES.items():
+        for name, body in now[path].items():
+            if name not in known.get(path, ()) and re.search(pattern, without_comments(body)):
+                messages.append(
+                    f"{path}: {name} is not in verify/README.md's table and touches query or sync state"
+                )
+    return messages
+
+
+def confirm():
+    now = {path: functions((ROOT / path).read_text()) for path in TOUCHES}
+    table = ROW.sub(
+        lambda row: f"| `{row[1]}` | `{row[2]}` | {row[3]} | "
+        f"`{fingerprint(now[row[1]].get(row[2], ''))}` |",
+        TABLE.read_text(),
+    )
+    TABLE.write_text(table)
+
+
+def run_case(jar, name, workers):
+    settings = CASES[name]
+    expected = settings["breaks"]
+    wrong = []
+    for rule in expected:
+        found, _ = tlc(jar, settings, [rule], workers)
+        if found != rule:
+            wrong.append(f"{name}: {rule} holds, but was expected to break")
+    if name.startswith("mistake-"):
+        past = f", replaying pre-{settings['past']} bug" if settings["past"] else ""
+        return wrong, f"caught by {expected[0]}{past}"
+    rest = [rule for rule in [*RULES, *ALSO] if rule not in expected]
+    found, output = tlc(jar, settings, rest, workers, coverage=name == "promise")
+    if found:
+        return [
+            *wrong,
+            f"{name}: {found} is broken. Run verify/check --trace {name} {found}",
+        ], ""
+    if name == "promise":
+        never = re.findall(r"<(\w+) line [^>]*>: 0:0", output)
+        idle = sorted(set(never) - {"Init"})
+        if idle:
+            wrong.append(f"promise: these actions are never taken: {', '.join(idle)}")
+        return wrong, f"{len(rest)} rules hold in {states(output)} states"
+    sys.exit(f"{name} is neither promise nor mistake")
+
+
+def report(status, name, messages, line):
+    if not messages:
+        print(f"{status:6} {name}: {line}")
+    for message in messages:
+        print(f"WRONG  {message}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--drift", action="store_true")
+    parser.add_argument("--confirm", action="store_true")
+    parser.add_argument("--trace", nargs=2, metavar=("CASE", "RULE"))
+    parser.add_argument("--config", metavar="CASE")
+    options = parser.parse_args()
+
+    if options.config:
+        print(config_of(CASES[options.config], [*RULES]), end="")
+        return 0
+
+    if options.trace:
+        name, rule = options.trace
+        found, output = tlc(tlc_jar(), CASES[name], [rule], workers=1)
+        if not found:
+            print(f"{name}: {rule} holds in all {states(output)} states.")
+            return 0
+        print(f"{name} breaks {rule}. {RULES.get(rule, '')}")
+        tell(output)
+        return 1
+
+    if options.confirm:
+        confirm()
+        print("Recorded covered code fingerprints in verify/README.md.")
+        return 0
+
+    changes = drift()
+    if changes:
+        print(
+            "DRIFT  Covered code changed since the model was last confirmed. Compare each function"
+        )
+        print("       with verify/QueryCoherence.tla, update the model if needed, run verify/check,")
+        print("       then run verify/check --confirm:")
+        for message in changes:
+            print(f"         {message}")
+    else:
+        print("ok     Covered code matches the fingerprints recorded in verify/README.md.")
+    if options.drift:
+        return 2 if changes else 0
+
+    started = time.monotonic()
+    jar = tlc_jar()
+    wrong = []
+    messages, line = run_case(jar, "promise", "auto")
+    wrong += messages
+    report("ok", "promise", messages, line)
+    with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 4) // 2)) as pool:
+        small = [name for name in CASES if name.startswith("mistake-")]
+        for name, (messages, line) in zip(
+            small, pool.map(lambda n: run_case(jar, n, 2), small)
+        ):
+            wrong += messages
+            report("ok", name, messages, line)
+    print(f"       in {time.monotonic() - started:.1f} s")
+    if wrong:
+        return 1
+    return 2 if changes else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

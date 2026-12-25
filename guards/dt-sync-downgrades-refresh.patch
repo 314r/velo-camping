@@ -1,6 +1,8 @@
 Mistake: DATAtourisme sync completion started a cached query without preserving an in-flight manual Refresh's force_refresh flag
 Run: mise x -- cargo test query::tests
 Says: dt_sync_completion_preserves_in_flight_forced_refresh
+Run: verify/check --drift
+Says: src/query.rs: start_query changed
 
 diff --git a/src/query.rs b/src/query.rs
 index 0000000..1111111 100644

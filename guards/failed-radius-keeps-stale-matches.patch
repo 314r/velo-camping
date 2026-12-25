@@ -1,6 +1,8 @@
 Mistake: changing corridor radius without clearing displayed matches left old radius results visible if the new Overpass query failed
 Run: mise x -- cargo test query::tests
 Says: changing_radius_clears_stale_display_even_if_new_query_fails
+Run: verify/check --drift
+Says: src/query.rs: start_query changed
 
 diff --git a/src/query.rs b/src/query.rs
 index 0000000..1111111 100644

@@ -8,6 +8,7 @@ use std::{
 const EARTH_RADIUS_KM: f64 = 6_371.008_8;
 const KM_PER_DEG_LAT: f64 = EARTH_RADIUS_KM * PI / 180.0;
 const CHUNK_STRIDE: usize = 64;
+const SHARED_BOUNDARY_VERTEX: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BBox {
@@ -51,7 +52,6 @@ impl BBox {
         lon >= self.min_lon - dlon && lon <= self.max_lon + dlon
     }
 
-    /// Rough check whether the track touches metropolitan France (plus Corsica).
     pub fn overlaps_france(&self) -> bool {
         self.max_lat >= 41.2 && self.min_lat <= 51.2 && self.max_lon >= -5.3 && self.min_lon <= 9.7
     }
@@ -191,7 +191,6 @@ pub fn parse_gpx(xml: &str, fallback_name: &str) -> Result<GpxTrack, GpxError> {
         }
     }
 
-    // Fallback to <rte><rtept> if no <trkpt> points exist.
     if raw_segments.is_empty() {
         for child in root
             .children()
@@ -337,8 +336,6 @@ fn fingerprint_points(points: &[TrackPoint]) -> String {
 }
 
 impl GpxTrack {
-    /// Projects `(lat, lon)` onto the full GPX track and returns the closest match
-    /// if within `max_radius_km`.
     pub fn project(&self, lat: f64, lon: f64, max_radius_km: f64) -> Option<RouteMatch> {
         if self.points.is_empty() || !self.bbox.contains_padded(lat, lon, max_radius_km) {
             return None;
@@ -378,8 +375,6 @@ impl GpxTrack {
         best
     }
 
-    /// Returns Douglas-Peucker simplified coordinate polylines split into chunks
-    /// suitable for Overpass `(around:R, ...)` queries.
     pub fn simplified_chunks(
         &self,
         tolerance_km: f64,
@@ -411,8 +406,7 @@ impl GpxTrack {
                     if chunk_end == simplified.len() {
                         break;
                     }
-                    // Overlap by 1 vertex so adjacent corridor segments remain contiguous.
-                    offset = chunk_end - 1;
+                    offset = chunk_end - SHARED_BOUNDARY_VERTEX;
                 }
             }
             start = end;
@@ -465,11 +459,7 @@ fn project_onto_segment(lat: f64, lon: f64, a: TrackPoint, b: TrackPoint) -> Rou
         Side::OnRoute
     } else {
         let cross = abx * apy - aby * apx;
-        if cross > 0.0 {
-            Side::Left
-        } else {
-            Side::Right
-        }
+        if cross > 0.0 { Side::Left } else { Side::Right }
     };
 
     RouteMatch {
@@ -561,7 +551,6 @@ mod tests {
         let track = parse_gpx(SAMPLE_GPX, "fallback").unwrap();
         assert_eq!(track.name, "Loire Sample");
         assert_eq!(track.points.len(), 3);
-        // 0.2 deg lon at 47.9N is ~14.9 km
         assert!(track.total_km > 14.5 && track.total_km < 15.3);
         assert!(track.bbox.overlaps_france());
     }
@@ -593,19 +582,15 @@ mod tests {
     #[test]
     fn projects_within_and_outside_5km_corridor_with_side() {
         let track = parse_gpx(SAMPLE_GPX, "fallback").unwrap();
-        // ~4.45 km north of midpoint (47.90, 2.00) -> Left of eastbound track
         let north_inside = track.project(47.94, 2.00, 5.0).unwrap();
         assert!(north_inside.detour_km > 4.2 && north_inside.detour_km < 4.7);
         assert_eq!(north_inside.side, Side::Left);
         assert!((north_inside.route_km - track.total_km / 2.0).abs() < 0.1);
 
-        // ~3.3 km south of midpoint -> Right of eastbound track
         let south_inside = track.project(47.87, 2.00, 5.0).unwrap();
         assert_eq!(south_inside.side, Side::Right);
 
-        // ~5.56 km north -> outside 5.0 km corridor
         assert!(track.project(47.95, 2.00, 5.0).is_none());
-        // But inside 6.0 km corridor
         assert!(track.project(47.95, 2.00, 6.0).is_some());
     }
 
@@ -620,9 +605,11 @@ mod tests {
         xml.push_str(r#"</trkseg></trk></gpx>"#);
         let track = parse_gpx(&xml, "long").unwrap();
         let chunks = track.simplified_chunks(0.4, 40);
-        assert!(!chunks.is_empty());
+        assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|c| c.len() <= 40));
-        // Total simplified points should be significantly smaller than 300.
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].last(), pair[1].first());
+        }
         let total_pts: usize = chunks.iter().map(Vec::len).sum();
         assert!(total_pts < 260);
     }

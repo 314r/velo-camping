@@ -1,4 +1,3 @@
-//! Omarchy-styled native GPUI controls built directly on `gpui` primitives.
 use crate::{
     assets::{IconName, icon},
     theme::ActiveTheme,
@@ -31,8 +30,6 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-// --- Focus scope ------------------------------------------------------------
-
 pub fn focus_scope(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
@@ -41,8 +38,6 @@ pub fn focus_scope(id: impl Into<ElementId>) -> Stateful<Div> {
         .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
         .on_action(|_: &FocusPrev, window, cx| window.focus_prev(cx))
 }
-
-// --- Button -----------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -293,8 +288,6 @@ pub fn button(
     }
 }
 
-// --- Tooltip ----------------------------------------------------------------
-
 pub fn with_tooltip<T: StatefulInteractiveElement>(control: T, text: impl Into<SharedString>) -> T {
     let text = text.into();
     control
@@ -322,8 +315,6 @@ impl Render for TooltipView {
             .child(self.0.clone())
     }
 }
-
-// --- Dialog -----------------------------------------------------------------
 
 type DialogCloseHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 
@@ -425,8 +416,6 @@ pub fn dialog_title(title: impl Into<SharedString>, cx: &App) -> Div {
         .text_color(cx.theme().foreground)
         .child(title.into())
 }
-
-// --- Popover Menu -----------------------------------------------------------
 
 #[derive(Clone)]
 pub struct MenuItem {
@@ -689,14 +678,9 @@ impl RenderOnce for PopoverMenu {
                         .text_color(t.foreground)
                         .child(div().flex_1().whitespace_nowrap().child(item.label))
                         .when_some(item.checked, |row, checked| {
-                            row.child(
-                                div()
-                                    .w(rems(0.875))
-                                    .flex_shrink_0()
-                                    .when(checked, |slot| {
-                                        slot.child(icon(IconName::Check).size(rems(0.875)))
-                                    }),
-                            )
+                            row.child(div().w(rems(0.875)).flex_shrink_0().when(checked, |slot| {
+                                slot.child(icon(IconName::Check).size(rems(0.875)))
+                            }))
                         })
                         .on_hover(move |hovered, window, cx| {
                             if *hovered && !disabled {
@@ -725,8 +709,6 @@ impl RenderOnce for PopoverMenu {
         div().relative().child(probe).child(trigger).children(popup)
     }
 }
-
-// --- Choice / Select --------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct ChoiceItem {
@@ -1098,8 +1080,6 @@ fn next_enabled(enabled: &[usize], current: Option<usize>, key: &str) -> Option<
     Some(enabled[index])
 }
 
-// --- Single-line Search Input -----------------------------------------------
-
 #[derive(Clone, Copy, Debug)]
 pub enum SearchInputEvent {
     Submit,
@@ -1380,7 +1360,11 @@ fn text_input_with_icon(
         .px(rems(0.45))
         .border_1()
         .rounded(corners.md)
-        .border_color(if focused { t.accent } else { t.control_border() })
+        .border_color(if focused {
+            t.accent
+        } else {
+            t.control_border()
+        })
         .bg(t.normal_fill())
         .font_family(t.mono_font.clone())
         .text_size(rems(0.75))
@@ -1499,8 +1483,6 @@ fn text_input_with_icon(
             )
         })
 }
-
-// --- Vertical overlay scrollbar ---------------------------------------------
 
 pub fn scrollbar(
     id: impl Into<ElementId>,

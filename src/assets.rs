@@ -1,4 +1,3 @@
-//! Embedded Lucide 24x24 SVG icons and GPUI `AssetSource`.
 //! Adapted from lucide (ISC / MIT).
 use gpui::{
     App, AssetSource, IntoElement, RenderOnce, Result, SharedString, StyleRefinement, Styled, Svg,

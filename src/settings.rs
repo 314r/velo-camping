@@ -241,25 +241,26 @@ impl SettingsWindow {
 
         match self.section {
             Section::Appearance => {
-                let theme_btn = |id: &'static str, label: &'static str, mode: ThemeMode| -> Button {
-                    let active = config.theme == mode;
-                    let app_win = app_window;
-                    button(
-                        id,
-                        label,
-                        if active {
-                            ButtonVariant::Accent
-                        } else {
-                            ButtonVariant::Outline
-                        },
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| {
-                        app_win
-                            .update(cx, |app, _, cx| app.set_theme(mode, cx))
-                            .ok();
-                    })
-                };
+                let theme_btn =
+                    |id: &'static str, label: &'static str, mode: ThemeMode| -> Button {
+                        let active = config.theme == mode;
+                        let app_win = app_window;
+                        button(
+                            id,
+                            label,
+                            if active {
+                                ButtonVariant::Accent
+                            } else {
+                                ButtonVariant::Outline
+                            },
+                            cx,
+                        )
+                        .on_click(move |_, _, cx| {
+                            app_win
+                                .update(cx, |app, _, cx| app.set_theme(mode, cx))
+                                .ok();
+                        })
+                    };
 
                 body = body
                     .child(setting_group(
@@ -544,7 +545,12 @@ impl SettingsWindow {
     }
 }
 
-fn setting_group(title: &str, help: &str, control: impl IntoElement, t: &crate::theme::Theme) -> Div {
+fn setting_group(
+    title: &str,
+    help: &str,
+    control: impl IntoElement,
+    t: &crate::theme::Theme,
+) -> Div {
     div()
         .flex()
         .flex_col()

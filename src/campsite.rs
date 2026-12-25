@@ -44,14 +44,91 @@ impl DataSource {
     }
 }
 
-/// Inclusive calendar season span (month 1..=12, day 1..=31).
-/// Supports wrap-around seasons such as Dec 1 – Mar 15.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MonthDay {
+    month: u8,
+    day: u8,
+}
+
+impl MonthDay {
+    pub fn new(month: u8, day: u8) -> Option<Self> {
+        if !(1..=12).contains(&month) || !(1..=days_in_month(month)).contains(&day) {
+            return None;
+        }
+        Some(Self { month, day })
+    }
+
+    pub const fn month(self) -> u8 {
+        self.month
+    }
+
+    pub const fn day(self) -> u8 {
+        self.day
+    }
+
+    fn ordinal(self) -> u16 {
+        day_of_year(self.month, self.day)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StarFilter(u8);
+
+impl StarFilter {
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    pub fn toggle(&mut self, bucket: u8) {
+        self.0 ^= 1u8 << bucket.min(5);
+    }
+
+    pub fn contains(self, bucket: u8) -> bool {
+        (self.0 & (1u8 << bucket.min(5))) != 0
+    }
+
+    pub fn matches(self, stars: Option<u8>) -> bool {
+        self.is_empty() || self.contains(stars.unwrap_or(0))
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct RawOpeningPeriod {
+    start_month: u8,
+    start_day: u8,
+    end_month: u8,
+    end_day: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawOpeningPeriod", into = "RawOpeningPeriod")]
 pub struct OpeningPeriod {
-    pub start_month: u8,
-    pub start_day: u8,
-    pub end_month: u8,
-    pub end_day: u8,
+    start: MonthDay,
+    end: MonthDay,
+}
+
+impl TryFrom<RawOpeningPeriod> for OpeningPeriod {
+    type Error = &'static str;
+
+    fn try_from(raw: RawOpeningPeriod) -> Result<Self, Self::Error> {
+        Self::new(raw.start_month, raw.start_day, raw.end_month, raw.end_day)
+            .ok_or("invalid opening period date")
+    }
+}
+
+impl From<OpeningPeriod> for RawOpeningPeriod {
+    fn from(p: OpeningPeriod) -> Self {
+        Self {
+            start_month: p.start.month,
+            start_day: p.start.day,
+            end_month: p.end.month,
+            end_day: p.end.day,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,28 +143,21 @@ impl OpeningPeriod {
         if !(1..=12).contains(&start_month) || !(1..=12).contains(&end_month) {
             return None;
         }
-        let sd = start_day.clamp(1, days_in_month(start_month));
-        let ed = end_day.clamp(1, days_in_month(end_month));
-        Some(Self {
-            start_month,
-            start_day: sd,
-            end_month,
-            end_day: ed,
-        })
+        let start = MonthDay::new(start_month, start_day.clamp(1, days_in_month(start_month)))?;
+        let end = MonthDay::new(end_month, end_day.clamp(1, days_in_month(end_month)))?;
+        Some(Self { start, end })
     }
 
     pub const fn year_round() -> Self {
         Self {
-            start_month: 1,
-            start_day: 1,
-            end_month: 12,
-            end_day: 31,
+            start: MonthDay { month: 1, day: 1 },
+            end: MonthDay { month: 12, day: 31 },
         }
     }
 
     pub fn is_year_round(self) -> bool {
-        let s = day_of_year(self.start_month, self.start_day);
-        let e = day_of_year(self.end_month, self.end_day);
+        let s = self.start.ordinal();
+        let e = self.end.ordinal();
         if s <= e {
             e - s >= 355
         } else {
@@ -95,14 +165,13 @@ impl OpeningPeriod {
         }
     }
 
-    pub fn contains(self, month: u8, day: u8) -> bool {
-        let target = day_of_year(month, day);
-        let start = day_of_year(self.start_month, self.start_day);
-        let end = day_of_year(self.end_month, self.end_day);
+    pub fn contains(self, date: MonthDay) -> bool {
+        let target = date.ordinal();
+        let start = self.start.ordinal();
+        let end = self.end.ordinal();
         if start <= end {
             target >= start && target <= end
         } else {
-            // Wrap-around across New Year (e.g. Dec 1 – Mar 15)
             target >= start || target <= end
         }
     }
@@ -113,12 +182,11 @@ impl OpeningPeriod {
         }
         let m_start = day_of_year(month, 1);
         let m_end = day_of_year(month, days_in_month(month));
-        let start = day_of_year(self.start_month, self.start_day);
-        let end = day_of_year(self.end_month, self.end_day);
+        let start = self.start.ordinal();
+        let end = self.end.ordinal();
         if start <= end {
             start <= m_end && end >= m_start
         } else {
-            // [start..=366] U [1..=end]
             m_end >= start || m_start <= end
         }
     }
@@ -129,10 +197,10 @@ impl OpeningPeriod {
         }
         format!(
             "{:02} {} – {:02} {}",
-            self.start_day,
-            month_short(self.start_month),
-            self.end_day,
-            month_short(self.end_month)
+            self.start.day,
+            month_short(self.start.month),
+            self.end.day,
+            month_short(self.end.month)
         )
     }
 }
@@ -200,8 +268,6 @@ pub fn format_opening_periods(periods: &[OpeningPeriod]) -> Option<String> {
     Some(formatted.join(", "))
 }
 
-/// Parses common OpenStreetMap `opening_hours` strings into structured calendar
-/// opening periods (supports `24/7`, English/French month ranges, and `DD/MM-DD/MM`).
 pub fn parse_osm_opening_periods(raw: &str) -> Vec<OpeningPeriod> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -235,7 +301,6 @@ pub fn parse_osm_opening_periods(raw: &str) -> Vec<OpeningPeriod> {
 }
 
 fn parse_date_range_segment(seg: &str) -> Option<OpeningPeriod> {
-    // Split on '-' or '–' / 'au'
     let (left, right) = seg
         .split_once('-')
         .or_else(|| seg.split_once('–'))
@@ -246,7 +311,6 @@ fn parse_date_range_segment(seg: &str) -> Option<OpeningPeriod> {
 }
 
 fn parse_month_day_endpoint(part: &str, is_start: bool) -> Option<(u8, u8)> {
-    // Numeric DD/MM or DD.MM (optionally followed by hours/weekdays)
     let first_tok = part.split_whitespace().next()?;
     if let Some((a, b)) = first_tok
         .split_once('/')
@@ -267,7 +331,6 @@ fn parse_month_day_endpoint(part: &str, is_start: bool) -> Option<(u8, u8)> {
         return None;
     }
 
-    // "Apr 15" or "Apr"
     if let Some(m) = parse_month_name(tokens[0]) {
         let d = tokens
             .get(1)
@@ -277,7 +340,6 @@ fn parse_month_day_endpoint(part: &str, is_start: bool) -> Option<(u8, u8)> {
         return Some((m, d));
     }
 
-    // "15 Apr" or "15 avril"
     if let Ok(d) = tokens[0].parse::<u8>()
         && (1..=31).contains(&d)
         && let Some(&m_tok) = tokens.get(1)
@@ -307,8 +369,7 @@ fn parse_month_name(tok: &str) -> Option<u8> {
     }
 }
 
-/// Parses a user-entered `DD/MM` (or `DD-MM`, `DD.MM`) date string.
-pub fn parse_user_day_month(input: &str) -> Option<(u8, u8)> {
+pub fn parse_user_day_month(input: &str) -> Option<MonthDay> {
     let clean = input.trim();
     if clean.is_empty() {
         return None;
@@ -319,11 +380,7 @@ pub fn parse_user_day_month(input: &str) -> Option<(u8, u8)> {
         .or_else(|| clean.split_once('.'))?;
     let day: u8 = d_str.trim().parse().ok()?;
     let month: u8 = m_str.trim().parse().ok()?;
-    if (1..=12).contains(&month) && (1..=days_in_month(month)).contains(&day) {
-        Some((month, day))
-    } else {
-        None
-    }
+    MonthDay::new(month, day)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -400,11 +457,11 @@ impl Campsite {
         format_opening_periods(&self.opening_periods).or_else(|| self.opening_hours.clone())
     }
 
-    pub fn open_status_on(&self, month: u8, day: u8) -> OpenStatus {
+    pub fn open_status_on(&self, date: MonthDay) -> OpenStatus {
         if self.opening_periods.is_empty() {
             return OpenStatus::Unknown;
         }
-        if self.opening_periods.iter().any(|p| p.contains(month, day)) {
+        if self.opening_periods.iter().any(|p| p.contains(date)) {
             OpenStatus::Open
         } else {
             OpenStatus::Closed
@@ -454,8 +511,6 @@ impl Campsite {
     }
 }
 
-/// Checks if a name or description indicates an excluded category:
-/// naturist camp, youth hostel, or non-campsite gîte/refuge.
 pub fn is_excluded_by_text(name: &str, description: &str) -> bool {
     let combined = strip_accents(&format!("{name} {description}").to_lowercase());
 
@@ -501,8 +556,6 @@ pub fn is_excluded_by_text(name: &str, description: &str) -> bool {
     false
 }
 
-/// Detects campervan-only parking areas (*aires de camping-car*) that are not
-/// traditional tent campsites.
 pub fn is_campervan_only_name(name: &str, tents: Option<bool>) -> bool {
     if tents == Some(false) {
         return true;
@@ -526,7 +579,6 @@ pub fn is_campervan_only_name(name: &str, tents: Option<bool>) -> bool {
     looks_like_aire && !norm.contains("camping de mon village")
 }
 
-/// Normalizes phone numbers into a clean, readable format (e.g. `+33 2 54 20 46 96`).
 pub fn normalize_phone(raw: &str) -> Option<String> {
     let mut normalized = Vec::new();
     for part in raw.split([';', '/', '|']) {
@@ -597,8 +649,6 @@ pub fn normalize_website(raw: &str) -> Option<String> {
     }
 }
 
-/// Deduplicates nearby campsites (both OSM node+way duplicates and OSM+DATAtourisme
-/// cross-source overlaps), merging fields to maximize phone & opening-date completeness.
 pub fn deduplicate_and_merge(mut items: Vec<Campsite>) -> Vec<Campsite> {
     items.sort_by(|a, b| {
         richness_score(b)
@@ -777,8 +827,6 @@ fn names_match(a: &str, b: &str, ta: &HashSet<String>, tb: &HashSet<String>) -> 
     inter * 2 >= min_len && inter >= 1
 }
 
-/// Matches filtered & deduplicated campsites against `track` within `radius_km`,
-/// sorted along the route from start to finish.
 pub fn match_campsites_to_track(
     candidates: Vec<Campsite>,
     track: &GpxTrack,
@@ -895,12 +943,13 @@ mod tests {
 
     #[test]
     fn parses_opening_periods_and_evaluates_dates() {
+        let md = |m, d| MonthDay::new(m, d).unwrap();
         let p = parse_osm_opening_periods("Apr 15-Oct 05");
         assert_eq!(p.len(), 1);
-        assert!(p[0].contains(4, 15));
-        assert!(p[0].contains(7, 20));
-        assert!(!p[0].contains(4, 14));
-        assert!(!p[0].contains(11, 1));
+        assert!(p[0].contains(md(4, 15)));
+        assert!(p[0].contains(md(7, 20)));
+        assert!(!p[0].contains(md(4, 14)));
+        assert!(!p[0].contains(md(11, 1)));
         assert!(p[0].overlaps_month(4));
         assert!(p[0].overlaps_month(10));
         assert!(!p[0].overlaps_month(11));
@@ -909,16 +958,19 @@ mod tests {
         assert_eq!(fr, vec![OpeningPeriod::new(5, 1, 9, 30).unwrap()]);
 
         let winter = OpeningPeriod::new(12, 3, 3, 7).unwrap();
-        assert!(winter.contains(12, 25));
-        assert!(winter.contains(1, 15));
-        assert!(!winter.contains(6, 1));
+        assert!(winter.contains(md(12, 25)));
+        assert!(winter.contains(md(1, 15)));
+        assert!(!winter.contains(md(6, 1)));
 
         let yr = parse_osm_opening_periods("24/7");
         assert!(yr[0].is_year_round());
         assert_eq!(format_opening_periods(&yr).as_deref(), Some("Year-round"));
 
-        assert_eq!(parse_user_day_month("15/06"), Some((6, 15)));
+        assert_eq!(parse_user_day_month("15/06"), Some(md(6, 15)));
         assert_eq!(parse_user_day_month("31/02"), None);
+
+        let invalid_json = r#"{"start_month":13,"start_day":1,"end_month":10,"end_day":1}"#;
+        assert!(serde_json::from_str::<OpeningPeriod>(invalid_json).is_err());
     }
 
     #[test]
@@ -985,7 +1037,13 @@ mod tests {
         assert_eq!(merged[0].phone.as_deref(), Some("+33 2 38 88 39 39"));
         assert_eq!(merged[0].email.as_deref(), Some("contact@gaston.fr"));
         assert_eq!(merged[0].stars, Some(2));
-        assert_eq!(merged[0].open_status_on(6, 15), OpenStatus::Open);
-        assert_eq!(merged[0].open_status_on(12, 15), OpenStatus::Closed);
+        assert_eq!(
+            merged[0].open_status_on(MonthDay::new(6, 15).unwrap()),
+            OpenStatus::Open
+        );
+        assert_eq!(
+            merged[0].open_status_on(MonthDay::new(12, 15).unwrap()),
+            OpenStatus::Closed
+        );
     }
 }

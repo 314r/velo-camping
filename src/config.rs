@@ -223,7 +223,10 @@ pub fn write_atomically(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(dir)?;
     let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let temp = dir.join(format!("{TEMP_PREFIX}{name}.{}.{seq}.tmp", std::process::id()));
+    let temp = dir.join(format!(
+        "{TEMP_PREFIX}{name}.{}.{seq}.tmp",
+        std::process::id()
+    ));
     let mut file = File::create(&temp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -305,11 +308,8 @@ mod tests {
         assert!(text.contains("# user comment"));
         assert!(text.contains("theme = \"dark\" # daytime"));
 
-        let (reloaded, problem) = Config::load_from(
-            path,
-            dir.path().join("data"),
-            dir.path().join("cache"),
-        );
+        let (reloaded, problem) =
+            Config::load_from(path, dir.path().join("data"), dir.path().join("cache"));
         assert_eq!(problem, None);
         assert_eq!(reloaded.theme, ThemeMode::Dark);
         assert_eq!(reloaded.radius.get(), 10.0);

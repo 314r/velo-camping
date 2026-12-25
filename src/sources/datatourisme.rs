@@ -76,9 +76,6 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
-/// Streams `lieux.json.gz` from the daily DATAtourisme open-data mirror,
-/// extracting only valid French campsites (with phone numbers) into a small
-/// local cache file (~1.5 MB).
 pub fn sync_datatourisme(
     dest_path: &Path,
     mut on_progress: impl FnMut(SyncProgress),
@@ -141,8 +138,6 @@ pub fn sync_datatourisme(
     Ok(cache)
 }
 
-/// Streams top-level JSON objects from the `"@graph": [ ... ]` array in a
-/// DATAtourisme JSON-LD document without loading the whole file into memory.
 pub fn parse_graph_stream<R: Read>(
     reader: R,
     mut on_found: impl FnMut(usize),
@@ -150,7 +145,6 @@ pub fn parse_graph_stream<R: Read>(
     let mut reader = BufReader::with_capacity(128 * 1024, reader);
     let mut buf = [0u8; 64 * 1024];
 
-    // Phase 1: Seek to `"@graph"` then opening `[`.
     let mut header_window = Vec::new();
     let mut leftover: Vec<u8> = Vec::new();
     let mut found_graph = false;
@@ -181,7 +175,6 @@ pub fn parse_graph_stream<R: Read>(
         }
     }
 
-    // Phase 2: Stream top-level `{ ... }` objects inside `@graph`.
     let mut campsites = Vec::new();
     let mut obj_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     let mut depth: u32 = 0;
@@ -220,7 +213,6 @@ pub fn parse_graph_stream<R: Read>(
                     b'}' => {
                         depth -= 1;
                         if depth == 0 {
-                            // Fast pre-filter before paying JSON deserialization cost.
                             if contains_camping_hint(&obj_buf)
                                 && let Ok(val) = serde_json::from_slice::<Value>(&obj_buf)
                                 && let Some(camp) = parse_datatourisme_object(&val)
@@ -263,8 +255,7 @@ pub fn parse_graph_stream<R: Read>(
 }
 
 fn contains_camping_hint(bytes: &[u8]) -> bool {
-    find_bytes(bytes, b"\"Camping\"").is_some()
-        || find_bytes(bytes, b"\"CampingAndCaravanning\"").is_some()
+    find_bytes(bytes, b"Camping").is_some() || find_bytes(bytes, b"NaturalArea").is_some()
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -286,7 +277,6 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn parse_datatourisme_object(obj: &Value) -> Option<Campsite> {
     let types = collect_type_names(obj.get("@type")?);
 
-    // Must be a campsite type.
     let is_camping = types
         .iter()
         .any(|t| t == "Camping" || t == "CampingAndCaravanning" || t == "NaturalArea");
@@ -294,7 +284,6 @@ fn parse_datatourisme_object(obj: &Value) -> Option<Campsite> {
         return None;
     }
 
-    // Strict exclusions: gîtes, youth hostels, hotels, holiday villages, PRLs, campervan areas.
     let excluded_types = [
         "YouthHostel",
         "YouthHostelAndInternationalCenter",
@@ -318,7 +307,6 @@ fn parse_datatourisme_object(obj: &Value) -> Option<Campsite> {
         return None;
     }
 
-    // Campervan-only areas without explicit `Camping` type are excluded.
     let has_campervan_type = types.iter().any(|t| t == "CamperVanArea");
     let has_explicit_camping = types.iter().any(|t| t == "Camping" || t == "NaturalArea");
     if has_campervan_type && !has_explicit_camping {
@@ -337,7 +325,6 @@ fn parse_datatourisme_object(obj: &Value) -> Option<Campsite> {
         return None;
     }
 
-    // Check themes / features for naturism mentions
     if let Some(themes) = obj.get("hasTheme")
         && value_mentions_naturist(themes)
     {
@@ -407,7 +394,6 @@ fn extract_localized_text(val: Option<&Value>) -> Option<String> {
             .and_then(Value::as_str)
             .and_then(clean_opt),
         Value::Array(arr) => {
-            // Prefer French label, fall back to first non-empty label.
             for item in arr {
                 if item.get("@language").and_then(Value::as_str) == Some("fr")
                     && let Some(s) = extract_localized_text(Some(item))
@@ -707,6 +693,13 @@ mod tests {
               }
             },
             {
+              "@id": "https://data.datatourisme.fr/1/natural-area",
+              "@type": ["Accommodation", "https://www.datatourisme.fr/ontology/core#NaturalArea"],
+              "rdfs:label": { "@value": "Aire Naturelle de la Plage", "@language": "fr" },
+              "hasContact": { "schema:telephone": "+33 2 47 00 11 22" },
+              "isLocatedAt": { "schema:geo": { "schema:latitude": 47.41, "schema:longitude": 0.99 } }
+            },
+            {
               "@id": "https://data.datatourisme.fr/1/campervan-only",
               "@type": ["Accommodation", "CamperVanArea", "CampingAndCaravanning"],
               "rdfs:label": { "@value": "Aire camping-car de Madine", "@language": "fr" },
@@ -735,7 +728,7 @@ mod tests {
         }"#;
 
         let sites = parse_graph_stream(fixture.as_bytes(), |_| {}).unwrap();
-        assert_eq!(sites.len(), 1);
+        assert_eq!(sites.len(), 2);
         let c = &sites[0];
         assert_eq!(c.name, "Camping Municipal de la Loire");
         assert_eq!(c.phone.as_deref(), Some("+33 2 54 20 46 96"));
@@ -751,5 +744,8 @@ mod tests {
             OpeningPeriod::new(4, 30, 10, 3).unwrap()
         );
         assert_eq!(c.opening_hours.as_deref(), Some("30 Apr – 03 Oct"));
+
+        assert_eq!(sites[1].name, "Aire Naturelle de la Plage");
+        assert_eq!(sites[1].phone.as_deref(), Some("+33 2 47 00 11 22"));
     }
 }

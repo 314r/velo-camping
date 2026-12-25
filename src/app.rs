@@ -1,8 +1,8 @@
 use crate::{
     assets::{IconName, icon},
     campsite::{
-        Campsite, MatchedCampsite, OpenStatus, match_campsites_to_track, month_full, month_short,
-        parse_user_day_month,
+        Campsite, MatchedCampsite, MonthDay, OpenStatus, StarFilter, match_campsites_to_track,
+        month_full, month_short, parse_user_day_month,
     },
     checked::{RadiusKm, TextPercent},
     config::{Config, ExportFormat, ThemeMode},
@@ -27,10 +27,10 @@ use crate::{
     },
 };
 use gpui::{
-    Anchor, AnyWindowHandle, App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, IntoElement, KeyBinding, MouseButton, PathPromptOptions, Render,
-    ScrollStrategy, SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window,
-    WindowHandle, div, prelude::*, px, rems, transparent_black, uniform_list,
+    Anchor, App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
+    IntoElement, KeyBinding, MouseButton, PathPromptOptions, Render, ScrollStrategy, SharedString,
+    Styled, Subscription, Task, UniformListScrollHandle, Window, WindowHandle, div, prelude::*, px,
+    rems, transparent_black, uniform_list,
 };
 use std::{
     fs, io,
@@ -149,10 +149,7 @@ enum OpeningFilter {
     Today,
     YearRound,
     Month(u8),
-    DayMonth {
-        month: u8,
-        day: u8,
-    },
+    DayMonth(MonthDay),
 }
 
 impl OpeningFilter {
@@ -164,30 +161,27 @@ impl OpeningFilter {
         match self {
             Self::Any => "Any date".into(),
             Self::Today => {
-                let (m, d) = today_month_day();
-                format!("Today ({d:02} {})", month_short(m))
+                let today = today_month_day();
+                format!("Today ({:02} {})", today.day(), month_short(today.month()))
             }
             Self::YearRound => "Year-round".into(),
             Self::Month(m) => month_full(m).into(),
-            Self::DayMonth { month, day } => format!("{day:02} {}", month_short(month)),
+            Self::DayMonth(date) => format!("{:02} {}", date.day(), month_short(date.month())),
         }
     }
 
     fn status(self, campsite: &Campsite) -> OpenStatus {
         match self {
             Self::Any => OpenStatus::Open,
-            Self::Today => {
-                let (m, d) = today_month_day();
-                campsite.open_status_on(m, d)
-            }
+            Self::Today => campsite.open_status_on(today_month_day()),
             Self::YearRound => campsite.year_round_status(),
             Self::Month(m) => campsite.open_status_in_month(m),
-            Self::DayMonth { month, day } => campsite.open_status_on(month, day),
+            Self::DayMonth(date) => campsite.open_status_on(date),
         }
     }
 }
 
-fn today_month_day() -> (u8, u8) {
+fn today_month_day() -> MonthDay {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -195,8 +189,7 @@ fn today_month_day() -> (u8, u8) {
     civil_month_day_from_days(secs.div_euclid(86_400))
 }
 
-/// Howard Hinnant's exact civil-from-days conversion (returns `(month, day)`).
-fn civil_month_day_from_days(z: i64) -> (u8, u8) {
+fn civil_month_day_from_days(z: i64) -> MonthDay {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -205,7 +198,7 @@ fn civil_month_day_from_days(z: i64) -> (u8, u8) {
     let mp = (5 * doy + 2) / 153;
     let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
-    (month, day)
+    MonthDay::new(month, day).expect("valid Gregorian calendar date")
 }
 
 #[derive(Clone, Debug)]
@@ -223,8 +216,7 @@ pub struct CampingApp {
     selected_id: Option<String>,
     only_with_phone: bool,
     only_municipal: bool,
-    /// Bitmask for stars filter: bit 0 = unrated, bits 1..=5 = 1★..5★. 0 = all.
-    star_mask: u8,
+    star_filter: StarFilter,
     opening_filter: OpeningFilter,
     include_unknown_dates: bool,
     opening_menu_open: bool,
@@ -272,7 +264,6 @@ impl CampingApp {
         let focus_handle = cx.focus_handle();
         let dialog_focus = cx.focus_handle();
 
-        // Load existing DATAtourisme cache immediately if available.
         let cached_dt = DataTourismeCache::load(&config.datatourisme_cache_path());
         let has_initial_dt = cached_dt.is_some();
         let needs_dt_sync = match &cached_dt {
@@ -299,12 +290,12 @@ impl CampingApp {
             cx.observe(&date_input, |this, input, cx| {
                 let raw = input.read(cx).text().trim().to_owned();
                 if raw.is_empty() {
-                    if matches!(this.opening_filter, OpeningFilter::DayMonth { .. }) {
+                    if matches!(this.opening_filter, OpeningFilter::DayMonth(_)) {
                         this.opening_filter = OpeningFilter::Any;
                         this.sync_map_matches(cx);
                     }
-                } else if let Some((month, day)) = parse_user_day_month(&raw) {
-                    this.opening_filter = OpeningFilter::DayMonth { month, day };
+                } else if let Some(date) = parse_user_day_month(&raw) {
+                    this.opening_filter = OpeningFilter::DayMonth(date);
                     this.sync_map_matches(cx);
                 }
                 cx.notify();
@@ -321,7 +312,7 @@ impl CampingApp {
             selected_id: None,
             only_with_phone: false,
             only_municipal: false,
-            star_mask: 0,
+            star_filter: StarFilter::default(),
             opening_filter: OpeningFilter::Any,
             include_unknown_dates: true,
             opening_menu_open: false,
@@ -351,7 +342,6 @@ impl CampingApp {
 
         this.focus_handle.focus(window, cx);
 
-        // DATAtourisme is always kept in sync automatically on startup (skipped in unit tests).
         #[cfg(not(test))]
         if needs_dt_sync {
             this.start_datatourisme_sync(false, cx);
@@ -530,7 +520,7 @@ impl CampingApp {
         match event {
             SearchInputEvent::Escape => {
                 self.date_input.update(cx, |s, cx| s.clear(cx));
-                if matches!(self.opening_filter, OpeningFilter::DayMonth { .. }) {
+                if matches!(self.opening_filter, OpeningFilter::DayMonth(_)) {
                     self.opening_filter = OpeningFilter::Any;
                 }
                 self.focus_handle.focus(window, cx);
@@ -617,7 +607,6 @@ impl CampingApp {
         }
     }
 
-    /// Loads a parsed track directly with pre-supplied candidates (used in unit tests).
     #[cfg(test)]
     pub fn load_track_for_test(
         &mut self,
@@ -732,8 +721,6 @@ impl CampingApp {
                                     ),
                                     cx,
                                 );
-                            } else if res.from_overpass_cache {
-                                // Quietly display cached results
                             }
                             app.sync_map_matches(cx);
                         }
@@ -753,7 +740,7 @@ impl CampingApp {
     fn has_active_filters(&self, cx: &App) -> bool {
         self.only_with_phone
             || self.only_municipal
-            || self.star_mask != 0
+            || !self.star_filter.is_empty()
             || self.opening_filter.is_active()
             || !self.search_input.read(cx).text().trim().is_empty()
     }
@@ -761,7 +748,7 @@ impl CampingApp {
     fn reset_filters(&mut self, cx: &mut Context<Self>) {
         self.only_with_phone = false;
         self.only_municipal = false;
-        self.star_mask = 0;
+        self.star_filter.clear();
         self.opening_filter = OpeningFilter::Any;
         self.include_unknown_dates = true;
         self.search_input.update(cx, |s, cx| s.clear(cx));
@@ -771,7 +758,7 @@ impl CampingApp {
     }
 
     fn toggle_star(&mut self, star: u8, cx: &mut Context<Self>) {
-        self.star_mask ^= 1u8 << star;
+        self.star_filter.toggle(star);
         self.sync_map_matches(cx);
         cx.notify();
     }
@@ -783,11 +770,8 @@ impl CampingApp {
         if self.only_municipal && !c.municipal {
             return false;
         }
-        if self.star_mask != 0 {
-            let bucket = c.stars.unwrap_or(0).min(5);
-            if (self.star_mask & (1u8 << bucket)) == 0 {
-                return false;
-            }
+        if !self.star_filter.matches(c.stars) {
+            return false;
         }
         c.matches_search(terms)
     }
@@ -1242,7 +1226,6 @@ impl CampingApp {
         let date_raw = self.date_input.read(cx).text().trim().to_owned();
         let invalid_date = !date_raw.is_empty() && parse_user_day_month(&date_raw).is_none();
 
-        // Multi-select star rating pills: unrated (0) + 1★..5★
         let star_pills = [
             (0u8, "Unrated", "Unrated campsites (non classés)"),
             (1, "1★", "1-star campsites"),
@@ -1252,7 +1235,7 @@ impl CampingApp {
             (5, "5★", "5-star campsites"),
         ]
         .map(|(star, label, tip)| {
-            let active = (self.star_mask & (1u8 << star)) != 0;
+            let active = self.star_filter.contains(star);
             with_tooltip(
                 button(
                     ("star-pill", u64::from(star)),
@@ -1272,7 +1255,6 @@ impl CampingApp {
             )
         });
 
-        // Opening date dropdown: Any / Today / Year-round / Jan..Dec
         let mut opening_items = vec![
             MenuItem::new("Any date").checked(self.opening_filter == OpeningFilter::Any),
             MenuItem::new("Open today").checked(self.opening_filter == OpeningFilter::Today),
@@ -2268,9 +2250,6 @@ impl Render for CampingApp {
     }
 }
 
-#[allow(dead_code)]
-fn _window_handle_type_check(_: AnyWindowHandle) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2375,38 +2354,31 @@ mod tests {
         );
 
         app.update(cx, |app, cx| {
-            // Star filter: 3★ only
             app.toggle_star(3, cx);
             assert_eq!(app.visible_matches(cx).len(), 1);
             assert_eq!(app.visible_matches(cx)[0].campsite.id, "1");
 
-            // Add unrated too -> both show
             app.toggle_star(0, cx);
             assert_eq!(app.visible_matches(cx).len(), 2);
 
-            // Opening date filter (default: exclude confirmed closed, keep unknown)
             app.reset_filters(cx);
-            app.opening_filter = OpeningFilter::DayMonth { month: 6, day: 15 };
+            app.opening_filter = OpeningFilter::DayMonth(MonthDay::new(6, 15).unwrap());
             assert_eq!(app.visible_matches(cx).len(), 2);
             assert_eq!(app.date_status_counts(cx), (0, 1));
 
-            // Strict mode (confirmed open only): hides #2 (unknown)
             app.include_unknown_dates = false;
             assert_eq!(app.visible_matches(cx).len(), 1);
             assert_eq!(app.visible_matches(cx)[0].campsite.id, "1");
 
-            // Winter date (Dec 25) in exclude-closed mode: #1 is confirmed closed (excluded), #2 is unknown (kept)
             app.include_unknown_dates = true;
-            app.opening_filter = OpeningFilter::DayMonth { month: 12, day: 25 };
+            app.opening_filter = OpeningFilter::DayMonth(MonthDay::new(12, 25).unwrap());
             assert_eq!(app.date_status_counts(cx), (1, 1));
             assert_eq!(app.visible_matches(cx).len(), 1);
             assert_eq!(app.visible_matches(cx)[0].campsite.id, "2");
 
-            // Winter date (Dec 25) in confirmed-open mode: 0 campsites
             app.include_unknown_dates = false;
             assert_eq!(app.visible_matches(cx).len(), 0);
 
-            // Phone-only filter + clipboard Markdown export
             app.reset_filters(cx);
             app.only_with_phone = true;
             assert_eq!(app.visible_matches(cx).len(), 1);
@@ -2421,9 +2393,11 @@ mod tests {
 
     #[test]
     fn civil_month_day_handles_known_dates() {
-        // 1970-01-01 = day 0, 2026-12-25 = day 20812
-        assert_eq!(civil_month_day_from_days(0), (1, 1));
-        assert_eq!(civil_month_day_from_days(20_812), (12, 25));
+        assert_eq!(civil_month_day_from_days(0), MonthDay::new(1, 1).unwrap());
+        assert_eq!(
+            civil_month_day_from_days(20_812),
+            MonthDay::new(12, 25).unwrap()
+        );
     }
 
     #[test]
@@ -2574,14 +2548,9 @@ mod tests {
         window
             .update(&mut cx, |app, _, cx| {
                 app.load_track_for_test(track, candidates, cx);
-            })
-            .unwrap();
-        // First capture fits the map bounds, then inject mock raster tiles & re-capture!
-        let _ = cx.capture_screenshot(any_window).unwrap();
-        window
-            .update(&mut cx, |app, _, cx| {
-                app.map
-                    .update(cx, |map, cx| map.inject_mock_tiles_for_bounds(cx));
+                app.map.update(cx, |map, cx| {
+                    map.inject_mock_tiles_for_bounds(size(px(828.), px(540.)), cx)
+                });
             })
             .unwrap();
         let img = cx.capture_screenshot(any_window).unwrap();

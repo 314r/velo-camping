@@ -24,6 +24,11 @@ use std::{
 const TILE_SIZE: f64 = 256.0;
 const MIN_ZOOM: f64 = 4.0;
 const MAX_ZOOM: f64 = 17.0;
+const FRANCE_CENTER_LAT: f64 = 46.6;
+const FRANCE_CENTER_LON: f64 = 2.4;
+const FRANCE_DEFAULT_ZOOM: f64 = 6.0;
+const MAX_RENDERED_TRACK_POINTS: usize = 2500;
+const MAX_CACHED_TILES: usize = 256;
 const MAX_CONCURRENT_TILE_FETCHES: usize = 4;
 const USER_AGENT: &str = concat!("camping-gpui/", env!("CARGO_PKG_VERSION"));
 
@@ -71,10 +76,9 @@ impl EventEmitter<MapEvent> for MapView {}
 impl MapView {
     pub fn new(tiles_dir: PathBuf, show_tiles: bool) -> Self {
         Self {
-            // Default view centered on France
-            center_lat: 46.6,
-            center_lon: 2.4,
-            zoom: 6.0,
+            center_lat: FRANCE_CENTER_LAT,
+            center_lon: FRANCE_CENTER_LON,
+            zoom: FRANCE_DEFAULT_ZOOM,
             track: None,
             simplified_track: Vec::new(),
             radius_km: 5.0,
@@ -96,8 +100,7 @@ impl MapView {
         self.simplified_track = track
             .as_ref()
             .map(|t| {
-                // Keep reasonable visual detail for rendering without choking path tessellation.
-                let step = (t.points.len() / 2500).max(1);
+                let step = (t.points.len() / MAX_RENDERED_TRACK_POINTS).max(1);
                 t.points
                     .iter()
                     .step_by(step)
@@ -147,19 +150,18 @@ impl MapView {
     }
 
     #[cfg(test)]
-    pub fn inject_mock_tiles_for_bounds(&mut self, cx: &mut Context<Self>) {
-        let mut img = RgbaImage::from_fn(256, 256, |x, y| {
-            // Light OSM-like beige land + subtle road grid lines (BGRA order)
+    pub fn inject_mock_tiles_for_bounds(&mut self, viewport: Size<Pixels>, cx: &mut Context<Self>) {
+        if self.needs_fit {
+            self.apply_fit(viewport);
+        }
+        let img = RgbaImage::from_fn(256, 256, |x, y| {
             if x % 64 == 0 || y % 64 == 0 {
                 image::Rgba([195, 215, 225, 255])
             } else {
                 image::Rgba([225, 238, 232, 255])
             }
         });
-        for px_bytes in img.as_chunks_mut::<4>().0 {
-            px_bytes.swap(0, 2);
-        }
-        let tile = Arc::new(RenderImage::new(vec![Frame::new(img)]));
+        let tile = render_image_from_rgba(img);
         for z in 9u8..=12 {
             let n = 1i32 << z;
             let (cx_n, cy_n) = lat_lon_to_norm(self.center_lat, self.center_lon);
@@ -297,8 +299,7 @@ impl MapView {
                         map.in_flight_tiles = map.in_flight_tiles.saturating_sub(1);
                         match result {
                             Ok(img) => {
-                                // Keep tile cache bounded in RAM.
-                                if map.tiles.len() > 256 {
+                                if map.tiles.len() > MAX_CACHED_TILES {
                                     map.tiles.retain(|k, _| k.z == key.z);
                                 }
                                 map.tiles.insert(key, TileSlot::Ready(img));
@@ -425,44 +426,24 @@ impl Render for MapView {
                 move |bounds, _, window, cx| {
                     let map = entity.read(cx);
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        // Layer 1: Base background + OSM raster tiles (or vector grid).
-                        // Separate GPUI paint layers guarantee back-to-front ordering across
-                        // Quads, Paths, and PolychromeSprites (tiles).
-                        window.paint_layer(|window| {
-                            window.paint_quad(fill(bounds, theme.inset));
-                            if map.show_tiles {
-                                paint_tiles(map, bounds, window);
-                            } else {
-                                paint_vector_grid(map, bounds, &theme, window);
-                            }
-                        });
+                        window.paint_quad(fill(bounds, theme.inset));
+                        if map.show_tiles {
+                            paint_tiles(map, bounds, window);
+                        } else {
+                            paint_vector_grid(map, bounds, &theme, window);
+                        }
 
-                        // Layer 2: Subtle dark-mode dim over bright OSM tiles.
                         if map.show_tiles && theme.appearance == Appearance::Dark {
-                            window.paint_layer(|window| {
-                                window.paint_quad(fill(bounds, theme.background.opacity(0.22)));
-                            });
+                            window.paint_quad(fill(bounds, theme.background.opacity(0.22)));
                         }
 
-                        // Layer 3: Translucent ±radius corridor band.
                         if map.simplified_track.len() >= 2 {
-                            window.paint_layer(|window| {
-                                paint_corridor(map, bounds, window);
-                            });
+                            paint_corridor(map, bounds, window);
+                            paint_track_line(map, bounds, window);
                         }
 
-                        // Layer 4: High-contrast GPX trace (dark halo + white casing + vivid core).
-                        if map.simplified_track.len() >= 2 {
-                            window.paint_layer(|window| {
-                                paint_track_line(map, bounds, window);
-                            });
-                        }
-
-                        // Layer 5: Start/End markers + all campsite markers on top of everything.
-                        window.paint_layer(|window| {
-                            paint_track_endpoints(map, bounds, window);
-                            paint_markers(map, bounds, &theme, window);
-                        });
+                        paint_track_endpoints(map, bounds, window);
+                        paint_markers(map, bounds, &theme, window);
                     });
                 }
             },
@@ -758,7 +739,6 @@ fn paint_markers(
     let no_phone_fill: gpui::Hsla = rgb(0xd97706).into();
     let selected_fill: gpui::Hsla = rgb(0x2563eb).into();
 
-    // Draw unselected markers first, then hovered/selected on top so they're never occluded.
     for (idx, m) in map.matches.iter().enumerate() {
         if map.selected == Some(idx) || map.hovered == Some(idx) {
             continue;
@@ -851,14 +831,18 @@ fn load_or_fetch_tile(key: TileKey, cache_dir: &Path) -> Result<Arc<RenderImage>
         bytes
     };
 
-    let mut rgba: RgbaImage = image::load_from_memory(&png_bytes)
+    let rgba: RgbaImage = image::load_from_memory(&png_bytes)
         .map_err(|err| format!("tile decode failed: {err}"))?
         .into_rgba8();
+    Ok(render_image_from_rgba(rgba))
+}
+
+fn render_image_from_rgba(mut rgba: RgbaImage) -> Arc<RenderImage> {
     // GPUI RenderImage expects BGRA pixel layout.
     for px_bytes in rgba.as_chunks_mut::<4>().0 {
         px_bytes.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new(vec![Frame::new(rgba)])))
+    Arc::new(RenderImage::new(vec![Frame::new(rgba)]))
 }
 
 fn lat_lon_to_norm(lat: f64, lon: f64) -> (f64, f64) {

@@ -8,10 +8,6 @@ const REVERSE_ENDPOINTS: [&str; 2] = [
 const USER_AGENT: &str = concat!("camping-gpui/", env!("CARGO_PKG_VERSION"));
 const MAX_DISTANCE_METERS: f64 = 1500.0;
 
-/// Enriches French campsites that are missing street address, postcode, or city
-/// using the free IGN Géoplateforme / BAN batch reverse geocoder in a single HTTP request.
-/// Existing address fields from OSM or DATAtourisme are never overwritten; network errors
-/// are ignored so offline usage stays seamless.
 pub fn fill_missing_french_addresses(matches: &mut [MatchedCampsite]) {
     let missing_indices: Vec<usize> = matches
         .iter()
@@ -144,7 +140,10 @@ fn parse_reverse_csv(csv: &str) -> Vec<ReverseRow> {
         {
             continue;
         }
-        let Some(id) = cols.get(idx_id).and_then(|s| s.trim().parse::<usize>().ok()) else {
+        let Some(id) = cols
+            .get(idx_id)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        else {
             continue;
         };
 

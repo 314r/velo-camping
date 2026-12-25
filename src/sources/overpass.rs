@@ -34,17 +34,12 @@ struct CachedOverpass {
     campsites: Vec<Campsite>,
 }
 
-pub struct OverpassResult {
-    pub campsites: Vec<Campsite>,
-    pub from_cache: bool,
-}
-
 pub fn fetch_corridor(
     track: &GpxTrack,
     radius: RadiusKm,
     cache_dir: &Path,
     force_refresh: bool,
-) -> Result<OverpassResult, String> {
+) -> Result<Vec<Campsite>, String> {
     let cache_name = format!("{}_{}.json", track.fingerprint, radius.meters());
     let cache_path = cache_dir.join(&cache_name);
     let now = unix_now();
@@ -55,10 +50,7 @@ pub fn fetch_corridor(
         && cached.version >= CACHE_VERSION
         && now.saturating_sub(cached.fetched_unix) < CACHE_TTL_SECS
     {
-        return Ok(OverpassResult {
-            campsites: cached.campsites,
-            from_cache: true,
-        });
+        return Ok(cached.campsites);
     }
 
     let chunks = track.simplified_chunks(SIMPLIFY_TOLERANCE_KM, MAX_POINTS_PER_CHUNK);
@@ -86,10 +78,7 @@ pub fn fetch_corridor(
         let _ = write_atomically(cache_dir, &cache_name, &bytes);
     }
 
-    Ok(OverpassResult {
-        campsites: all,
-        from_cache: false,
-    })
+    Ok(all)
 }
 
 fn build_query(coords: &[(f64, f64)], radius_m: u32) -> String {
@@ -176,7 +165,6 @@ fn element_to_campsite(el: OverpassElement) -> Option<Campsite> {
             .filter(|s| !s.is_empty())
     };
 
-    // Strict exclusions on OSM tags: naturist camps, youth hostels, backcountry bivouac-only, gîtes
     if is_excluded_osm_tags(tags) {
         return None;
     }
@@ -286,7 +274,6 @@ fn element_to_campsite(el: OverpassElement) -> Option<Campsite> {
 fn is_excluded_osm_tags(tags: &HashMap<String, String>) -> bool {
     let val = |k: &str| tags.get(k).map(|s| s.trim().to_lowercase());
 
-    // Naturist / nudist exclusion
     if matches!(
         val("nudism").as_deref(),
         Some("yes" | "obligatory" | "designated" | "permissive" | "customary")
@@ -297,7 +284,6 @@ fn is_excluded_osm_tags(tags: &HashMap<String, String>) -> bool {
         return true;
     }
 
-    // Youth hostel / gîte / private / scout-only exclusions
     if matches!(
         val("tourism").as_deref(),
         Some("hostel" | "guest_house" | "chalet" | "alpine_hut" | "wilderness_hut" | "hotel")

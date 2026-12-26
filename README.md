@@ -50,7 +50,19 @@ Préparer ses étapes en voyage à vélo demande souvent de jongler entre une tr
 
 ## ⚡ Installation
 
-### Sous Ubuntu (24.04 LTS et suivantes)
+### Sous Ubuntu (26.04 LTS et suivantes)
+
+#### Paquet `.deb` (recommandé)
+
+Téléchargez le paquet `velo-camping_*_amd64.deb` (ou `arm64.deb`) depuis la dernière [Release GitHub](https://github.com/314r/velo-camping/releases/latest), puis installez-le :
+
+```bash
+sudo apt install ./velo-camping_*_amd64.deb
+```
+
+**Vélo Camping** apparaît aussitôt dans le menu d'applications et peut ouvrir vos fichiers `.gpx`. Pour désinstaller : `sudo apt remove velo-camping`.
+
+#### Ou compiler depuis les sources (Ubuntu 24.04 LTS / 26.04 LTS)
 
 Installez les bibliothèques système et Rust (`rustup`), puis compilez et installez l'application :
 

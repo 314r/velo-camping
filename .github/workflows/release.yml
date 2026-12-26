@@ -1,0 +1,94 @@
+# Builds Ubuntu 26.04 LTS .deb packages (amd64 and arm64) on every published
+# GitHub Release (and on manual workflow_dispatch) and attaches them with SHA-256
+# checksums to the release.
+name: Release DEB
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional Debian version override (defaults to Cargo.toml)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-deb:
+    name: Build .deb (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI and Debian packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config dpkg-dev \
+            libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxkbcommon-x11-dev mesa-vulkan-drivers
+      - uses: jdx/mise-action@v2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: deb-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}-${{ github.sha }}
+          restore-keys: deb-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}-
+      - name: Build .deb package
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="${RELEASE_TAG:-$INPUT_VERSION}"
+          ./bin/package-deb "$version"
+      - name: Verify .deb package installation
+        run: |
+          set -- dist/velo-camping_*_${{ matrix.arch }}.deb
+          deb="$1"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          sudo apt-get install -y "./$deb"
+          test -x /usr/bin/camping
+          test -f /usr/share/applications/camping.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/camping.svg
+          dpkg -s velo-camping
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist/velo-camping_*.deb
+          if-no-files-found: error
+
+  publish:
+    name: Attach .deb packages to release
+    needs: build-deb
+    if: github.event_name == 'release'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA-256 checksums and upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          cd release-assets
+          sha256sum *.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" *.deb SHA256SUMS.txt --repo "$REPO" --clobber

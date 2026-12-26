@@ -1,0 +1,117 @@
+#!/bin/sh
+# Builds an Ubuntu/Debian .deb package in dist/velo-camping_<version>_<arch>.deb.
+# Usage: ./bin/package-deb [version]
+# Requires: dpkg-deb, dpkg-shlibdeps (package: dpkg-dev on Ubuntu/Debian).
+set -eu
+
+cd "$(dirname "$0")/.."
+
+PKG_NAME="velo-camping"
+RAW_VERSION="${1:-}"
+if [ -z "$RAW_VERSION" ]; then
+    RAW_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+fi
+VERSION="${RAW_VERSION#v}"
+if [ -z "$VERSION" ]; then
+    echo "error: could not determine package version" >&2
+    exit 1
+fi
+case "$VERSION" in
+    [0-9]*) ;;
+    *)
+        echo "error: Debian version must start with a digit (got '$VERSION')" >&2
+        exit 1
+        ;;
+esac
+
+if ! command -v dpkg-deb >/dev/null 2>&1; then
+    echo "error: dpkg-deb not found (install dpkg on Ubuntu/Debian)" >&2
+    exit 1
+fi
+
+ARCH=$(dpkg --print-architecture)
+
+./bin/build
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+STAGE="$WORK/pkg"
+mkdir -p \
+    "$STAGE/DEBIAN" \
+    "$STAGE/usr/bin" \
+    "$STAGE/usr/share/applications" \
+    "$STAGE/usr/share/icons/hicolor/scalable/apps" \
+    "$STAGE/usr/share/doc/$PKG_NAME"
+
+install -Dm755 target/release/camping "$STAGE/usr/bin/camping"
+install -Dm644 assets/camping.desktop "$STAGE/usr/share/applications/camping.desktop"
+install -Dm644 assets/camping.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/camping.svg"
+install -Dm644 LICENSE "$STAGE/usr/share/doc/$PKG_NAME/copyright"
+install -Dm644 THIRD-PARTY-LICENSES.txt "$STAGE/usr/share/doc/$PKG_NAME/THIRD-PARTY-LICENSES.txt"
+
+SHLIBS=""
+if command -v dpkg-shlibdeps >/dev/null 2>&1; then
+    mkdir -p "$WORK/shlibs/debian"
+    printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$PKG_NAME" "$PKG_NAME" > "$WORK/shlibs/debian/control"
+    SHLIBS=$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$STAGE/usr/bin/camping" | sed -n 's/^shlibs:Depends=//p')
+fi
+
+DEPENDS="$SHLIBS"
+if [ -z "$DEPENDS" ]; then
+    DEPENDS="libc6, libfontconfig1, libwayland-client0, libxcb1, libxkbcommon0, libxkbcommon-x11-0"
+fi
+for dep in libvulkan1 libwayland-client0 fontconfig; do
+    case ", $DEPENDS," in
+        *", $dep,"*|*", $dep ("*) ;;
+        *) DEPENDS="$DEPENDS, $dep" ;;
+    esac
+done
+
+INSTALLED_SIZE=$(du -sk "$STAGE" | awk '{print $1}')
+
+cat > "$STAGE/DEBIAN/control" <<EOF
+Package: $PKG_NAME
+Version: $VERSION
+Section: utils
+Priority: optional
+Architecture: $ARCH
+Maintainer: Pierre Svaert <contact.314r@gmail.com>
+Homepage: https://github.com/314r/velo-camping
+Installed-Size: $INSTALLED_SIZE
+Depends: $DEPENDS
+Recommends: mesa-vulkan-drivers | vulkan-icd, xdg-desktop-portal
+Description: Find campsites and build roadbooks along a GPX itinerary
+ Vélo Camping loads a GPX cycling track, finds traditional campsites within a
+ configurable corridor (combining OpenStreetMap, French DATAtourisme, and BAN
+ addresses), and generates printable stage-by-stage A4 roadbooks.
+EOF
+
+cat > "$STAGE/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
+fi
+EOF
+chmod 755 "$STAGE/DEBIAN/postinst"
+
+cat > "$STAGE/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
+fi
+EOF
+chmod 755 "$STAGE/DEBIAN/postrm"
+
+mkdir -p dist
+OUT_DEB="dist/${PKG_NAME}_${VERSION}_${ARCH}.deb"
+dpkg-deb --root-owner-group --build "$STAGE" "$OUT_DEB"
+echo "Built $OUT_DEB"

@@ -440,6 +440,282 @@ pub fn format_step_label(step_km: f64) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AbbrevContext {
+    Place,
+    Campsite,
+    Address,
+}
+
+pub fn abbreviate_place(text: &str) -> String {
+    abbreviate_text(text, AbbrevContext::Place)
+}
+
+pub fn abbreviate_campsite_name(text: &str) -> String {
+    abbreviate_text(text, AbbrevContext::Campsite)
+}
+
+pub fn abbreviate_address(text: &str) -> String {
+    abbreviate_text(text, AbbrevContext::Address)
+}
+
+pub fn compact_opening(raw: &str) -> String {
+    raw.replace(" – ", "–")
+        .replace(" - ", "–")
+        .replace("Year-round", "Toute l'année")
+}
+
+#[derive(Clone, Debug)]
+struct TextToken {
+    text: String,
+    is_word: bool,
+}
+
+fn tokenize_text(input: &str) -> Vec<TextToken> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut current_is_word: Option<bool> = None;
+
+    for ch in input.chars() {
+        let is_word = ch.is_alphabetic();
+        if current_is_word == Some(is_word) {
+            current.push(ch);
+        } else {
+            if let Some(prev_word) = current_is_word {
+                tokens.push(TextToken {
+                    text: std::mem::take(&mut current),
+                    is_word: prev_word,
+                });
+            }
+            current.push(ch);
+            current_is_word = Some(is_word);
+        }
+    }
+    if let Some(prev_word) = current_is_word {
+        tokens.push(TextToken {
+            text: current,
+            is_word: prev_word,
+        });
+    }
+    tokens
+}
+
+fn match_case(original: &str, lower_abbrev: &str, capitalize_first: bool) -> String {
+    let starts_upper = original.chars().next().is_some_and(char::is_uppercase);
+    if !capitalize_first || !starts_upper {
+        return lower_abbrev.to_owned();
+    }
+    let mut chars = lower_abbrev.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(lower_abbrev.len());
+    for c in first.to_uppercase() {
+        out.push(c);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+fn abbreviate_text(input: &str, ctx: AbbrevContext) -> String {
+    let tokens = tokenize_text(input.trim());
+    let word_count = tokens.iter().filter(|t| t.is_word).count();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if !tok.is_word {
+            out.push_str(&tok.text);
+            i += 1;
+            continue;
+        }
+
+        let norm = normalize_ascii_lower(&tok.text);
+        let at_start = i == 0;
+        let has_prev_word = i >= 2 && tokens[i - 2].is_word;
+        let prev_sep = (i >= 1).then(|| tokens[i - 1].text.as_str());
+        let next_sep = tokens.get(i + 1).map(|t| t.text.as_str());
+        let next_word_norm = tokens
+            .get(i + 2)
+            .filter(|t| t.is_word)
+            .map(|t| normalize_ascii_lower(&t.text));
+        let has_next_word = next_word_norm.is_some();
+
+        // Multi-word sequences first.
+        if norm == "notre"
+            && matches!(next_sep, Some("-" | " "))
+            && next_word_norm.as_deref() == Some("dame")
+        {
+            out.push_str("N.-D.");
+            i += 3;
+            continue;
+        }
+        if ctx == AbbrevContext::Address {
+            if norm == "route" && matches!(next_sep, Some(" ")) {
+                match next_word_norm.as_deref() {
+                    Some("departementale") => {
+                        out.push_str("RD");
+                        i += 3;
+                        continue;
+                    }
+                    Some("nationale") => {
+                        out.push_str("RN");
+                        i += 3;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if norm == "rond"
+                && matches!(next_sep, Some("-" | " "))
+                && next_word_norm.as_deref() == Some("point")
+            {
+                out.push_str(&match_case(&tok.text, "rd-pt", at_start));
+                i += 3;
+                continue;
+            }
+            if norm == "lieu"
+                && matches!(next_sep, Some("-" | " "))
+                && next_word_norm.as_deref() == Some("dit")
+            {
+                out.push_str(&match_case(&tok.text, "l.-d.", at_start));
+                i += 3;
+                continue;
+            }
+            if norm == "zone" && matches!(next_sep, Some(" ")) {
+                match next_word_norm.as_deref() {
+                    Some("industrielle") => {
+                        out.push_str("ZI");
+                        i += 3;
+                        continue;
+                    }
+                    Some("artisanale") => {
+                        out.push_str("ZA");
+                        i += 3;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if ctx == AbbrevContext::Campsite
+            && norm == "aire"
+            && matches!(next_sep, Some(" "))
+            && next_word_norm.as_deref() == Some("naturelle")
+            && word_count > 2
+        {
+            out.push_str("Aire nat.");
+            i += 3;
+            continue;
+        }
+
+        // `-sur-` in French compound commune names -> `-s/` (e.g. Chaumont-sur-Loire -> Chaumont-s/Loire).
+        if norm == "sur"
+            && has_prev_word
+            && prev_sep == Some("-")
+            && next_sep == Some("-")
+            && has_next_word
+        {
+            out.push_str("s/");
+            i += 2; // consume `sur` and trailing `-`
+            continue;
+        }
+
+        // Saint / Sainte / Saints / Saintes when part of a compound name.
+        let compound_saint = has_next_word || prev_sep == Some("-");
+        if compound_saint {
+            let saint_abbrev = match norm.as_str() {
+                "saint" => Some("st"),
+                "sainte" => Some("ste"),
+                "saints" => Some("sts"),
+                "saintes" if has_next_word => Some("stes"),
+                _ => None,
+            };
+            if let Some(ab) = saint_abbrev {
+                out.push_str(&match_case(&tok.text, ab, true));
+                i += 1;
+                continue;
+            }
+        }
+
+        // Titles common in French street & place names.
+        let title_abbrev = match norm.as_str() {
+            "general" if has_next_word => Some("gén."),
+            "marechal" if has_next_word => Some("mal"),
+            "president" if has_next_word => Some("prés."),
+            "docteur" if has_next_word => Some("dr"),
+            "professeur" if has_next_word => Some("pr"),
+            "commandant" if has_next_word => Some("cdt"),
+            "capitaine" if has_next_word => Some("cne"),
+            "colonel" if has_next_word => Some("col."),
+            "lieutenant" if has_next_word => Some("lt"),
+            "monseigneur" if has_next_word => Some("mgr"),
+            _ => None,
+        };
+        if let Some(ab) = title_abbrev {
+            out.push_str(&match_case(&tok.text, ab, true));
+            i += 1;
+            continue;
+        }
+
+        // Campsite-specific abbreviations (when part of a multi-word name).
+        if ctx == AbbrevContext::Campsite && word_count > 1 {
+            let camp_abbrev = match norm.as_str() {
+                "camping" => Some("camp."),
+                "municipal" | "municipale" => Some("mun."),
+                "international" | "internationale" => Some("int."),
+                "caravaning" => Some("carav."),
+                "residentiel" | "residentielle" => Some("rés."),
+                _ => None,
+            };
+            if let Some(ab) = camp_abbrev {
+                out.push_str(&match_case(&tok.text, ab, true));
+                i += 1;
+                continue;
+            }
+        }
+
+        // Street / address abbreviations.
+        if ctx == AbbrevContext::Address {
+            let road_abbrev = match norm.as_str() {
+                "avenue" => Some("av."),
+                "boulevard" => Some("bd"),
+                "route" => Some("rte"),
+                "chemin" => Some("ch."),
+                "impasse" => Some("imp."),
+                "place" if has_next_word => Some("pl."),
+                "allee" | "allees" => Some("all."),
+                "passage" if has_next_word => Some("pass."),
+                "square" if has_next_word => Some("sq."),
+                "promenade" if has_next_word => Some("prom."),
+                "esplanade" if has_next_word => Some("espl."),
+                "faubourg" if has_next_word => Some("fg"),
+                "lotissement" => Some("lot."),
+                "residence" if has_next_word => Some("rés."),
+                "domaine" if has_next_word => Some("dom."),
+                "hameau" if has_next_word => Some("ham."),
+                "carrefour" if has_next_word => Some("carr."),
+                "traverse" if has_next_word => Some("trav."),
+                "sentier" if has_next_word => Some("sent."),
+                "departementale" => Some("dép."),
+                "nationale" if has_next_word => Some("nat."),
+                _ => None,
+            };
+            if let Some(ab) = road_abbrev {
+                out.push_str(&match_case(&tok.text, ab, at_start));
+                i += 1;
+                continue;
+            }
+        }
+
+        out.push_str(&tok.text);
+        i += 1;
+    }
+
+    out
+}
+
 pub fn suggested_filename(track: &GpxTrack, extension: &str) -> String {
     let stem = track
         .path
@@ -499,7 +775,11 @@ pub fn to_markdown(roadbook: &Roadbook) -> String {
         let _ = writeln!(
             out,
             "{}. **{} → {} → {:.1} km** *(km {:.1})*",
-            leg.index, leg.from.name, leg.to.name, leg.distance_km, leg.cumulative_km
+            leg.index,
+            abbreviate_place(&leg.from.name),
+            abbreviate_place(&leg.to.name),
+            leg.distance_km,
+            leg.cumulative_km
         );
         for m in &leg.campsites {
             let c = &m.campsite;
@@ -513,18 +793,23 @@ pub fn to_markdown(roadbook: &Roadbook) -> String {
                 parts.push("★".repeat(usize::from(stars)));
             }
             if c.municipal {
-                parts.push("Municipal".into());
+                parts.push("Mun.".into());
             }
             if let Some(phone) = &c.phone {
-                parts.push(format!("Tel: {phone}"));
+                parts.push(format!("Tél: {phone}"));
             }
             if let Some(open) = c.opening_summary() {
-                parts.push(open);
+                parts.push(compact_opening(&open));
             }
             if let Some(addr) = c.full_address() {
-                parts.push(addr);
+                parts.push(abbreviate_address(&addr));
             }
-            let _ = writeln!(out, "   - ⛺ **{}** — {}", c.name, parts.join(" · "));
+            let _ = writeln!(
+                out,
+                "   - ⛺ **{}** — {}",
+                abbreviate_campsite_name(&c.name),
+                parts.join(" · ")
+            );
         }
     }
     out
@@ -649,6 +934,7 @@ pub fn to_printable_html(roadbook: &Roadbook, auto_print: bool) -> String {
     font-weight: 700;
     font-size: calc(13.5px * var(--s));
     color: #18181b;
+    overflow-wrap: anywhere;
   }}
   .arrow {{
     color: #1d4ed8;
@@ -673,32 +959,38 @@ pub fn to_printable_html(roadbook: &Roadbook, auto_print: bool) -> String {
     white-space: nowrap;
   }}
   .campsites {{
-    margin: calc(6px * var(--s)) 0 calc(2px * var(--s)) calc(26px * var(--s));
+    margin: calc(6px * var(--s)) 0 calc(2px * var(--s)) calc(22px * var(--hs));
     display: flex;
     flex-direction: column;
     gap: calc(5px * var(--s));
+    min-width: 0;
   }}
   .camp {{
     border-left: calc(3px * var(--hs)) solid #15803d;
     background: #f4faf6;
     border-radius: 0 4px 4px 0;
-    padding: calc(5px * var(--s)) calc(9px * var(--s));
+    padding: calc(5px * var(--s)) calc(9px * var(--hs));
+    min-width: 0;
+    overflow-wrap: anywhere;
   }}
   .camp-head {{
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: baseline;
-    gap: calc(6px * var(--s)) 8px;
+    gap: calc(4px * var(--s)) 8px;
+    min-width: 0;
   }}
   .camp-title {{
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: calc(6px * var(--s));
+    gap: calc(5px * var(--s));
     font-weight: 600;
     color: #09090b;
     font-size: calc(12.5px * var(--s));
+    min-width: 0;
+    overflow-wrap: anywhere;
   }}
   .camp-icon {{
     width: calc(13px * var(--s));
@@ -727,7 +1019,9 @@ pub fn to_printable_html(roadbook: &Roadbook, auto_print: bool) -> String {
     color: #3f3f46;
     display: flex;
     flex-wrap: wrap;
-    gap: calc(4px * var(--s)) calc(12px * var(--s));
+    gap: calc(3px * var(--s)) calc(10px * var(--hs));
+    min-width: 0;
+    overflow-wrap: anywhere;
   }}
   .phone {{
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -784,6 +1078,8 @@ pub fn to_printable_html(roadbook: &Roadbook, auto_print: bool) -> String {
     const TENT_SVG: &str = r#"<svg class="camp-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 21 14 3"/><path d="M20.5 21 10 3"/><path d="M15.5 21 12 15l-3.5 6"/><path d="M2 21h20"/></svg>"#;
 
     for leg in &roadbook.legs {
+        let from_disp = abbreviate_place(&leg.from.name);
+        let to_disp = abbreviate_place(&leg.to.name);
         let _ = writeln!(
             out,
             r#"  <section class="stage">
@@ -799,8 +1095,8 @@ pub fn to_printable_html(roadbook: &Roadbook, auto_print: bool) -> String {
       <span class="cumul">km {:.1}</span>
     </div>"#,
             leg.index,
-            escape_html(&leg.from.name),
-            escape_html(&leg.to.name),
+            escape_html(&from_disp),
+            escape_html(&to_disp),
             leg.distance_km,
             leg.cumulative_km,
         );
@@ -809,6 +1105,7 @@ pub fn to_printable_html(roadbook: &Roadbook, auto_print: bool) -> String {
             out.push_str("    <div class=\"campsites\">\n");
             for m in &leg.campsites {
                 let c = &m.campsite;
+                let camp_name = abbreviate_campsite_name(&c.name);
                 let stars = c
                     .stars
                     .map(|n| {
@@ -819,7 +1116,7 @@ pub fn to_printable_html(roadbook: &Roadbook, auto_print: bool) -> String {
                     })
                     .unwrap_or_default();
                 let municipal = if c.municipal {
-                    r#"<span class="badge">Municipal</span>"#
+                    r#"<span class="badge">Mun.</span>"#
                 } else {
                     ""
                 };
@@ -831,7 +1128,7 @@ pub fn to_printable_html(roadbook: &Roadbook, auto_print: bool) -> String {
           <span class="camp-pos">km {:.1} · +{:.1} km {}</span>
         </div>
         <div class="camp-details">"#,
-                    escape_html(&c.name),
+                    escape_html(&camp_name),
                     m.route_km,
                     m.detour_km,
                     m.side.short(),
@@ -845,14 +1142,18 @@ pub fn to_printable_html(roadbook: &Roadbook, auto_print: bool) -> String {
                         );
                     }
                     None => {
-                        out.push_str(r#"          <span class="muted">No phone</span>"#);
+                        out.push_str(r#"          <span class="muted">Sans tél.</span>"#);
                     }
                 }
                 if let Some(open) = c.opening_summary() {
-                    let _ = write!(out, "<span>Open: {}</span>", escape_html(&open));
+                    let _ = write!(out, "<span>{}</span>", escape_html(&compact_opening(&open)));
                 }
                 if let Some(addr) = c.full_address() {
-                    let _ = write!(out, "<span>{}</span>", escape_html(&addr));
+                    let _ = write!(
+                        out,
+                        "<span>{}</span>",
+                        escape_html(&abbreviate_address(&addr))
+                    );
                 }
                 out.push_str("\n        </div>\n      </div>\n");
             }
@@ -920,39 +1221,43 @@ const HELVETICA_WIDTHS: [u16; 95] = [
 fn measure_text(text: &str, font_size: f32, bold: bool) -> f32 {
     let mut sum = 0u32;
     for ch in text.chars() {
-        let base = match ch {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
-            'ç' => 'c',
-            'Ç' => 'C',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'È' | 'É' | 'Ê' | 'Ë' => 'E',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
-            'ñ' => 'n',
-            'Ñ' => 'N',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
-            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => 'O',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
-            'ý' | 'ÿ' => 'y',
-            'Ÿ' => 'Y',
-            'œ' => 'w',
-            'Œ' => 'W',
-            '–' | '—' => '-',
-            '·' | '•' => '.',
-            '’' | '‘' => '\'',
-            '“' | '”' | '«' | '»' => '"',
-            other => other,
-        };
-        let w = if (0x20..=0x7E).contains(&(base as u32)) {
-            HELVETICA_WIDTHS[(base as u32 - 0x20) as usize]
-        } else {
-            556
+        let w: u16 = match ch {
+            '–' | '€' | '«' | '»' => 556,
+            '—' | '…' | 'Œ' => 1000,
+            'œ' => 944,
+            '·' | '•' => 278,
+            '’' | '‘' => 222,
+            '“' | '”' => 333,
+            _ => {
+                let base = match ch {
+                    'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+                    'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
+                    'ç' => 'c',
+                    'Ç' => 'C',
+                    'è' | 'é' | 'ê' | 'ë' => 'e',
+                    'È' | 'É' | 'Ê' | 'Ë' => 'E',
+                    'ì' | 'í' | 'î' | 'ï' => 'i',
+                    'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
+                    'ñ' => 'n',
+                    'Ñ' => 'N',
+                    'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+                    'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => 'O',
+                    'ù' | 'ú' | 'û' | 'ü' => 'u',
+                    'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
+                    'ý' | 'ÿ' => 'y',
+                    'Ÿ' => 'Y',
+                    other => other,
+                };
+                if (0x20..=0x7E).contains(&(base as u32)) {
+                    HELVETICA_WIDTHS[(base as u32 - 0x20) as usize]
+                } else {
+                    556
+                }
+            }
         };
         sum += u32::from(w);
     }
-    let scale = if bold { 1.11 } else { 1.0 };
+    let scale = if bold { 1.13 } else { 1.03 };
     (sum as f32 / 1000.0) * font_size * scale
 }
 
@@ -1011,22 +1316,39 @@ fn pdf_escape_winansi(text: &str) -> Vec<u8> {
 }
 
 fn wrap_text(text: &str, max_width: f32, font_size: f32, bold: bool) -> Vec<String> {
+    let max_width = max_width.max(font_size * 2.0);
     if measure_text(text, font_size, bold) <= max_width {
         return vec![text.to_owned()];
     }
     let mut lines = Vec::new();
     let mut current = String::new();
+
     for word in text.split_whitespace() {
         let candidate = if current.is_empty() {
             word.to_owned()
         } else {
             format!("{current} {word}")
         };
-        if !current.is_empty() && measure_text(&candidate, font_size, bold) > max_width {
+        if measure_text(&candidate, font_size, bold) <= max_width {
+            current = candidate;
+            continue;
+        }
+        if !current.is_empty() {
             lines.push(std::mem::take(&mut current));
+        }
+        if measure_text(word, font_size, bold) <= max_width {
             current.push_str(word);
         } else {
-            current = candidate;
+            // Break overlong hyphenated/slashed words cleanly, then by char if needed.
+            let pieces = split_long_word(word, max_width, font_size, bold);
+            let last_idx = pieces.len().saturating_sub(1);
+            for (idx, piece) in pieces.into_iter().enumerate() {
+                if idx < last_idx {
+                    lines.push(piece);
+                } else {
+                    current = piece;
+                }
+            }
         }
     }
     if !current.is_empty() {
@@ -1036,6 +1358,46 @@ fn wrap_text(text: &str, max_width: f32, font_size: f32, bold: bool) -> Vec<Stri
         lines.push(String::new());
     }
     lines
+}
+
+fn split_long_word(word: &str, max_width: f32, font_size: f32, bold: bool) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for (idx, ch) in word.char_indices() {
+        if matches!(ch, '-' | '/' | '–') {
+            let end = idx + ch.len_utf8();
+            chunks.push(&word[start..end]);
+            start = end;
+        }
+    }
+    if start < word.len() {
+        chunks.push(&word[start..]);
+    }
+
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for chunk in chunks {
+        let candidate = format!("{current}{chunk}");
+        if !current.is_empty() && measure_text(&candidate, font_size, bold) > max_width {
+            out.push(std::mem::take(&mut current));
+        }
+        if measure_text(chunk, font_size, bold) <= max_width {
+            current.push_str(chunk);
+        } else {
+            for ch in chunk.chars() {
+                let mut next = current.clone();
+                next.push(ch);
+                if !current.is_empty() && measure_text(&next, font_size, bold) > max_width {
+                    out.push(std::mem::take(&mut current));
+                }
+                current.push(ch);
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
 }
 
 fn truncate_to_width(text: &str, max_width: f32, font_size: f32, bold: bool) -> String {
@@ -1196,23 +1558,27 @@ struct StagePdfLayout {
 }
 
 fn plan_stage_layout(leg: &RoadbookLeg, s: f32) -> StagePdfLayout {
-    let num_size = 9.0 * s;
+    let hs = s.min(1.4);
+    let num_size = 9.0 * hs;
     let place_size = 10.5 * s;
     let dist_size = 9.5 * s;
-    let cumul_size = 8.5 * s;
+    let cumul_size = 8.5 * hs;
     let num_indent =
-        (measure_text(&format!("{:02}", leg.index), num_size, true) + 8.0 * s).max(20.0 * s);
-    let arrow_span = 9.0 * s + 12.0 * s;
+        (measure_text(&format!("{:02}", leg.index), num_size, true) + 6.0 * hs).max(18.0 * hs);
+    let arrow_span = 9.0 * s + 12.0 * hs;
     let dist_str = format!("{:.1} km", leg.distance_km);
-    let pill_w = measure_text(&dist_str, dist_size, true) + 10.0 * s;
+    let pill_w = measure_text(&dist_str, dist_size, true) + 10.0 * hs;
     let cumul_str = format!("km {:.1}", leg.cumulative_km);
     let cumul_w = measure_text(&cumul_str, cumul_size, false);
-    let line_step = 16.0 * s;
+    let line_step = 15.5 * s;
 
-    let first_line_w = (CONTENT_W - num_indent - cumul_w - 12.0).max(120.0);
+    let from_disp = abbreviate_place(&leg.from.name);
+    let to_disp = abbreviate_place(&leg.to.name);
+
+    let first_line_w = (CONTENT_W - num_indent - cumul_w - 10.0).max(120.0);
     let full_line_w = (CONTENT_W - num_indent).max(120.0);
-    let from_w = measure_text(&leg.from.name, place_size, true);
-    let to_w = measure_text(&leg.to.name, place_size, true);
+    let from_w = measure_text(&from_disp, place_size, true);
+    let to_w = measure_text(&to_disp, place_size, true);
 
     if from_w + arrow_span + to_w + arrow_span + pill_w <= first_line_w {
         StagePdfLayout {
@@ -1221,8 +1587,8 @@ fn plan_stage_layout(leg: &RoadbookLeg, s: f32) -> StagePdfLayout {
             line_step,
             wrap_after_from: false,
             wrap_pill: false,
-            from_label: leg.from.name.clone(),
-            to_label: leg.to.name.clone(),
+            from_label: from_disp,
+            to_label: to_disp,
             dist_str,
             pill_w,
             cumul_str,
@@ -1230,7 +1596,7 @@ fn plan_stage_layout(leg: &RoadbookLeg, s: f32) -> StagePdfLayout {
         }
     } else {
         let from_label = truncate_to_width(
-            &leg.from.name,
+            &from_disp,
             (first_line_w - arrow_span).max(60.0),
             place_size,
             true,
@@ -1243,7 +1609,7 @@ fn plan_stage_layout(leg: &RoadbookLeg, s: f32) -> StagePdfLayout {
                 wrap_after_from: true,
                 wrap_pill: false,
                 from_label,
-                to_label: leg.to.name.clone(),
+                to_label: to_disp,
                 dist_str,
                 pill_w,
                 cumul_str,
@@ -1251,7 +1617,7 @@ fn plan_stage_layout(leg: &RoadbookLeg, s: f32) -> StagePdfLayout {
             }
         } else {
             let to_label = truncate_to_width(
-                &leg.to.name,
+                &to_disp,
                 (full_line_w - arrow_span).max(60.0),
                 place_size,
                 true,
@@ -1285,14 +1651,15 @@ pub fn to_pdf(roadbook: &Roadbook) -> Vec<u8> {
     const AMBER: (f32, f32, f32) = (0.72, 0.36, 0.04);
 
     let s = roadbook.font_scale();
-    let num_size = 9.0 * s;
+    let hs = s.min(1.4);
+    let num_size = 9.0 * hs;
     let place_size = 10.5 * s;
     let dist_size = 9.5 * s;
-    let cumul_size = 8.5 * s;
-    let arrow_gap = 6.0 * s;
+    let cumul_size = 8.5 * hs;
+    let arrow_gap = 6.0 * hs;
     let arrow_advance = 9.0 * s + arrow_gap;
     let pill_h = 14.5 * s;
-    let camp_gap = 4.0 * s;
+    let camp_gap = 4.0 * hs;
 
     let mut pages: Vec<PdfPage> = Vec::new();
     let mut page = PdfPage::new();
@@ -1309,9 +1676,9 @@ pub fn to_pdf(roadbook: &Roadbook) -> Vec<u8> {
         let camps_total_h: f32 = camp_layouts.iter().map(|c| c.height + camp_gap).sum();
         let block_h = stage.height
             + if camps_total_h > 0.0 {
-                camps_total_h + 6.0 * s
+                camps_total_h + 6.0 * hs
             } else {
-                4.0 * s
+                4.0 * hs
             };
 
         let whole_block_needs_break =
@@ -1365,22 +1732,23 @@ pub fn to_pdf(roadbook: &Roadbook) -> Vec<u8> {
 
         page.rect_fill(x, y - 3.0 * s, stage.pill_w, pill_h, PILL_BG);
         page.rect_stroke(x, y - 3.0 * s, stage.pill_w, pill_h, 0.65, PILL_BORDER);
-        page.text("F2", dist_size, x + 5.0 * s, y, ACCENT, &stage.dist_str);
+        page.text("F2", dist_size, x + 5.0 * hs, y, ACCENT, &stage.dist_str);
 
         cursor_y -= stage.height;
         page_has_content = true;
 
         // Draw interleaved campsites for this leg
-        let card_x = MARGIN_X + stage.num_indent;
-        let card_w = CONTENT_W - stage.num_indent;
-        let tent_x = card_x + 7.0 * s;
-        let content_x = tent_x + 9.0 * s + 5.0 * s;
+        let card_indent = stage.num_indent.min(26.0);
+        let card_x = MARGIN_X + card_indent;
+        let card_w = CONTENT_W - card_indent;
+        let tent_x = card_x + 6.5 * hs;
+        let content_x = tent_x + 9.0 * hs + 5.0 * hs;
         let name_size = 9.5 * s;
         let pos_size = 8.0 * s;
         let muni_size = 8.0 * s;
         let detail_size = 8.5 * s;
-        let name_step = 12.0 * s;
-        let detail_step = 11.0 * s;
+        let name_step = 12.2 * s;
+        let detail_step = 11.2 * s;
 
         for (m, layout) in leg.campsites.iter().zip(camp_layouts.iter()) {
             if cursor_y - layout.height - camp_gap < BOTTOM_Y {
@@ -1393,13 +1761,13 @@ pub fn to_pdf(roadbook: &Roadbook) -> Vec<u8> {
             page.rect_fill(
                 card_x,
                 card_bottom,
-                (2.5 * s).clamp(2.0, 4.0),
+                (2.5 * hs).clamp(2.0, 3.8),
                 layout.height,
                 GREEN,
             );
 
             let mut cur_y = cursor_y - 12.0 * s;
-            page.tent_icon(tent_x, cur_y, s, GREEN);
+            page.tent_icon(tent_x, cur_y, hs, GREEN);
 
             if layout.meta_on_separate_line {
                 for line in &layout.name_lines {
@@ -1408,30 +1776,34 @@ pub fn to_pdf(roadbook: &Roadbook) -> Vec<u8> {
                 }
                 let mut mx = content_x;
                 if let Some(stars) = m.campsite.stars {
-                    mx = page.stars(stars, mx, cur_y, s, AMBER) + 5.0 * s;
+                    mx = page.stars(stars, mx, cur_y, s.min(1.8), AMBER) + 5.0 * hs;
                 }
                 if m.campsite.municipal {
-                    page.text("F3", muni_size, mx, cur_y, ACCENT, "Municipal");
+                    page.text("F3", muni_size, mx, cur_y, ACCENT, "Mun.");
                 }
                 if layout.pos_on_own_line {
                     cur_y -= detail_step;
-                    page.text("F1", pos_size, content_x, cur_y, MUTED, &layout.pos_str);
+                    for line in &layout.pos_lines {
+                        page.text("F1", pos_size, content_x, cur_y, MUTED, line);
+                        cur_y -= detail_step;
+                    }
+                    cur_y -= 1.0 * hs;
                 } else {
                     page.text(
                         "F1",
                         pos_size,
-                        card_x + card_w - layout.pos_w - 6.0 * s,
+                        card_x + card_w - layout.pos_w - 6.0 * hs,
                         cur_y,
                         MUTED,
                         &layout.pos_str,
                     );
+                    cur_y -= detail_step + 1.5 * hs;
                 }
-                cur_y -= detail_step + 1.5 * s;
             } else {
                 page.text(
                     "F1",
                     pos_size,
-                    card_x + card_w - layout.pos_w - 6.0 * s,
+                    card_x + card_w - layout.pos_w - 6.0 * hs,
                     cur_y,
                     MUTED,
                     &layout.pos_str,
@@ -1439,30 +1811,32 @@ pub fn to_pdf(roadbook: &Roadbook) -> Vec<u8> {
                 let first_name = layout.name_lines.first().map(String::as_str).unwrap_or("");
                 let mut cx = content_x;
                 page.text("F2", name_size, cx, cur_y, INK, first_name);
-                cx += measure_text(first_name, name_size, true) + 6.5 * s;
+                cx += measure_text(first_name, name_size, true) + 6.5 * hs;
                 if let Some(stars) = m.campsite.stars {
-                    cx = page.stars(stars, cx, cur_y, s, AMBER) + 5.0 * s;
+                    cx = page.stars(stars, cx, cur_y, s.min(1.8), AMBER) + 5.0 * hs;
                 }
                 if m.campsite.municipal {
-                    page.text("F3", muni_size, cx, cur_y, ACCENT, "Municipal");
+                    page.text("F3", muni_size, cx, cur_y, ACCENT, "Mun.");
                 }
                 cur_y -= name_step;
             }
 
-            if let Some((phone, rest)) = &layout.first_detail_split {
-                page.text("F2", detail_size, content_x, cur_y, GREEN, phone);
-                if !rest.is_empty() {
-                    let pw = measure_text(phone, detail_size, true);
-                    page.text(
-                        "F1",
-                        detail_size,
-                        content_x + pw + 6.0 * s,
-                        cur_y,
-                        MUTED,
-                        rest,
-                    );
+            if let Some((phone_lines, inline_rest)) = &layout.phone_block {
+                for (p_idx, p_line) in phone_lines.iter().enumerate() {
+                    page.text("F2", detail_size, content_x, cur_y, GREEN, p_line);
+                    if p_idx == 0 && !inline_rest.is_empty() {
+                        let pw = measure_text(p_line, detail_size, true);
+                        page.text(
+                            "F1",
+                            detail_size,
+                            content_x + pw + 5.0 * hs,
+                            cur_y,
+                            MUTED,
+                            inline_rest,
+                        );
+                    }
+                    cur_y -= detail_step;
                 }
-                cur_y -= detail_step;
             }
             for line in &layout.extra_lines {
                 page.text("F1", detail_size, content_x, cur_y, MUTED, line);
@@ -1472,7 +1846,7 @@ pub fn to_pdf(roadbook: &Roadbook) -> Vec<u8> {
             cursor_y = card_bottom - camp_gap;
         }
 
-        cursor_y -= 2.0 * s;
+        cursor_y -= 2.0 * hs;
         page.line(
             MARGIN_X,
             cursor_y,
@@ -1481,7 +1855,7 @@ pub fn to_pdf(roadbook: &Roadbook) -> Vec<u8> {
             0.5,
             DIVIDER,
         );
-        cursor_y -= 2.0 * s;
+        cursor_y -= 2.0 * hs;
     }
 
     pages.push(page);
@@ -1516,20 +1890,24 @@ struct CampsiteCardLayout {
     meta_on_separate_line: bool,
     pos_on_own_line: bool,
     pos_str: String,
+    pos_lines: Vec<String>,
     pos_w: f32,
-    first_detail_split: Option<(String, String)>,
+    phone_block: Option<(Vec<String>, String)>,
     extra_lines: Vec<String>,
 }
 
 fn campsite_card_layout(m: &MatchedCampsite, num_indent: f32, s: f32) -> CampsiteCardLayout {
     let c = &m.campsite;
-    let card_w = CONTENT_W - num_indent;
-    let inner_w = (card_w - (7.0 + 9.0 + 5.0 + 6.0) * s).max(120.0);
+    let hs = s.min(1.4);
+    let card_indent = num_indent.min(26.0);
+    let card_w = CONTENT_W - card_indent;
+    let inner_w = (card_w - (6.5 + 9.0 + 5.0 + 7.5) * hs).max(120.0);
     let name_size = 9.5 * s;
     let pos_size = 8.0 * s;
     let muni_size = 8.0 * s;
     let detail_size = 8.5 * s;
 
+    let camp_name = abbreviate_campsite_name(&c.name);
     let pos_str = format!(
         "km {:.1} · +{:.1} km {}",
         m.route_km,
@@ -1537,71 +1915,90 @@ fn campsite_card_layout(m: &MatchedCampsite, num_indent: f32, s: f32) -> Campsit
         m.side.short()
     );
     let pos_w = measure_text(&pos_str, pos_size, false);
+    let star_scale = s.min(1.8);
     let stars_w = c
         .stars
-        .map(|n| f32::from(n) * (7.8 * s) + 5.0 * s)
+        .map(|n| f32::from(n) * (7.8 * star_scale) + 5.0 * hs)
         .unwrap_or(0.0);
     let muni_w = if c.municipal {
-        measure_text("Municipal", muni_size, false) + 7.0 * s
+        measure_text("Mun.", muni_size, false) + 6.0 * hs
     } else {
         0.0
     };
-    let name_full_w = measure_text(&c.name, name_size, true);
-    let inline_head_w = name_full_w + 6.5 * s + stars_w + muni_w + 10.0 * s + pos_w;
+    let name_full_w = measure_text(&camp_name, name_size, true);
+    let inline_head_w = name_full_w + 6.5 * hs + stars_w + muni_w + 10.0 * hs + pos_w;
 
     let (name_lines, meta_on_separate_line) = if inline_head_w <= inner_w {
-        (vec![c.name.clone()], false)
+        (vec![camp_name], false)
     } else {
-        (wrap_text(&c.name, inner_w, name_size, true), true)
+        (wrap_text(&camp_name, inner_w, name_size, true), true)
     };
     let has_badges = c.stars.is_some() || c.municipal;
-    let pos_on_own_line =
-        meta_on_separate_line && has_badges && (stars_w + muni_w + pos_w + 6.0 * s > inner_w);
+    let pos_on_own_line = meta_on_separate_line
+        && (pos_w > inner_w || (has_badges && stars_w + muni_w + pos_w + 6.0 * hs > inner_w));
+    let pos_lines = if pos_on_own_line {
+        wrap_text(&pos_str, inner_w, pos_size, false)
+    } else {
+        vec![pos_str.clone()]
+    };
 
     let mut rest_parts = Vec::new();
     if let Some(open) = c.opening_summary() {
-        rest_parts.push(format!("Open: {open}"));
+        rest_parts.push(compact_opening(&open));
     }
     if let Some(addr) = c.full_address() {
-        rest_parts.push(addr);
+        rest_parts.push(abbreviate_address(&addr));
     }
     let rest_joined = rest_parts.join(" · ");
 
-    let (first_detail_split, extra_lines) = match &c.phone {
+    let (phone_block, extra_lines) = match &c.phone {
         Some(phone) => {
-            let pw = measure_text(phone, detail_size, true);
+            let phone_lines = wrap_text(phone, inner_w, detail_size, true);
             if rest_joined.is_empty() {
-                (Some((phone.clone(), String::new())), Vec::new())
-            } else if pw + 6.0 * s + measure_text(&rest_joined, detail_size, false) <= inner_w {
-                (
-                    Some((phone.clone(), format!("· {rest_joined}"))),
-                    Vec::new(),
-                )
+                (Some((phone_lines, String::new())), Vec::new())
             } else {
-                (
-                    Some((phone.clone(), String::new())),
-                    wrap_text(&rest_joined, inner_w, detail_size, false),
-                )
+                let inline_candidate = format!("· {rest_joined}");
+                let fits_inline = phone_lines.len() == 1
+                    && measure_text(&phone_lines[0], detail_size, true)
+                        + 5.0 * hs
+                        + measure_text(&inline_candidate, detail_size, false)
+                        <= inner_w;
+                if fits_inline {
+                    (Some((phone_lines, inline_candidate)), Vec::new())
+                } else {
+                    (
+                        Some((phone_lines, String::new())),
+                        wrap_text(&rest_joined, inner_w, detail_size, false),
+                    )
+                }
             }
         }
         None => {
             let combined = if rest_joined.is_empty() {
-                "No phone".to_owned()
+                "Sans tél.".to_owned()
             } else {
-                format!("No phone · {rest_joined}")
+                format!("Sans tél. · {rest_joined}")
             };
             (None, wrap_text(&combined, inner_w, detail_size, false))
         }
     };
 
-    let detail_lines = usize::from(first_detail_split.is_some())
-        + extra_lines.len()
-        + usize::from(pos_on_own_line);
+    let phone_line_count = phone_block.as_ref().map_or(0, |(lines, _)| lines.len());
+    let detail_lines = phone_line_count + extra_lines.len();
+    let meta_h = if meta_on_separate_line {
+        if pos_on_own_line {
+            11.2 * s * (1 + pos_lines.len()) as f32 + 1.0 * hs
+        } else {
+            11.2 * s + 1.5 * hs
+        }
+    } else {
+        0.0
+    };
     let height = 3.5 * s
-        + (name_lines.len() as f32) * (12.0 * s)
-        + if meta_on_separate_line { 12.5 * s } else { 0.0 }
-        + (detail_lines as f32) * (11.0 * s)
-        + 4.5 * s;
+        + (name_lines.len() as f32) * (12.2 * s)
+        + meta_h
+        + (detail_lines as f32) * (11.2 * s)
+        + 4.5 * hs;
 
     CampsiteCardLayout {
         height,
@@ -1609,8 +2006,9 @@ fn campsite_card_layout(m: &MatchedCampsite, num_indent: f32, s: f32) -> Campsit
         meta_on_separate_line,
         pos_on_own_line,
         pos_str,
+        pos_lines,
         pos_w,
-        first_detail_split,
+        phone_block,
         extra_lines,
     }
 }
@@ -1950,11 +2348,11 @@ mod tests {
         assert!(html.contains("@media print"));
         assert!(html.contains("window.print()"));
         assert!(html.contains("Commune d&#39;Été 0"));
-        assert!(html.contains("Camping Cœur 0"));
+        assert!(html.contains("Camp. Cœur 0"));
 
         let md = to_markdown(&rb);
         assert!(md.contains("Commune d'Été 0 → Commune d'Été 1"));
-        assert!(md.contains("Camping Cœur 0"));
+        assert!(md.contains("Camp. Cœur 0"));
 
         let pdf = to_pdf(&rb);
         assert!(pdf.starts_with(b"%PDF-1.4\n"));
@@ -1988,10 +2386,10 @@ mod tests {
         // Large bike-readable font size scales HTML CSS and creates more PDF pages with valid xref.
         let rb_bike = rb
             .clone()
-            .with_font_percent(RoadbookFontPercent::nearest(180));
+            .with_font_percent(RoadbookFontPercent::nearest(220));
         let html_bike = to_printable_html(&rb_bike, false);
-        assert!(html_bike.contains("--s: 1.80"));
-        assert!(html_bike.contains("text 180%"));
+        assert!(html_bike.contains("--s: 2.20"));
+        assert!(html_bike.contains("text 220%"));
 
         let pdf_bike = to_pdf(&rb_bike);
         let text_bike = String::from_utf8_lossy(&pdf_bike);
@@ -2001,7 +2399,71 @@ mod tests {
             text.matches("/Type /Page\n").count() + text.matches("/Type /Page ").count();
         assert!(
             bike_pages > std_pages,
-            "180% bike-readable PDF should paginate across more pages than 100% ({bike_pages} vs {std_pages})"
+            "220% bike-readable PDF should paginate across more pages than 100% ({bike_pages} vs {std_pages})"
         );
+    }
+
+    #[test]
+    fn abbreviates_french_places_campsites_and_addresses_cleanly() {
+        assert_eq!(
+            abbreviate_place("Saint-Pierre-des-Corps"),
+            "St-Pierre-des-Corps"
+        );
+        assert_eq!(
+            abbreviate_place("Sainte-Maure-de-Touraine"),
+            "Ste-Maure-de-Touraine"
+        );
+        assert_eq!(abbreviate_place("Saintes"), "Saintes");
+        assert_eq!(
+            abbreviate_place("Saintes-Maries-de-la-Mer"),
+            "Stes-Maries-de-la-Mer"
+        );
+        assert_eq!(abbreviate_place("Chaumont-sur-Loire"), "Chaumont-s/Loire");
+        assert_eq!(abbreviate_place("Notre-Dame-d'Oé"), "N.-D.-d'Oé");
+        assert_eq!(abbreviate_place("Toussaint"), "Toussaint");
+
+        assert_eq!(
+            abbreviate_address("10 Avenue du Général de Gaulle, 41150 Chaumont-sur-Loire"),
+            "10 av. du Gén. de Gaulle, 41150 Chaumont-s/Loire"
+        );
+        assert_eq!(
+            abbreviate_address("Route de Chambord, 41250 Bracieux"),
+            "Rte de Chambord, 41250 Bracieux"
+        );
+        assert_eq!(
+            abbreviate_address("Route Départementale 951, Chemin de Saint-Dyé"),
+            "RD 951, ch. de St-Dyé"
+        );
+        assert_eq!(
+            abbreviate_address("24 Boulevard du Maréchal Leclerc, Impasse des Lilas"),
+            "24 bd du Mal Leclerc, imp. des Lilas"
+        );
+
+        assert_eq!(
+            abbreviate_campsite_name("Camping Municipal de Saint-Dyé-sur-Loire"),
+            "Camp. Mun. de St-Dyé-s/Loire"
+        );
+        assert_eq!(
+            abbreviate_campsite_name("Aire Naturelle de Camping du Fleuve"),
+            "Aire nat. de Camp. du Fleuve"
+        );
+        assert_eq!(abbreviate_campsite_name("Camping"), "Camping");
+        assert_eq!(compact_opening("01 Apr – 30 Sep"), "01 Apr–30 Sep");
+
+        // Verify wrap_text strictly bounds even very long hyphenated words at 220% zoom.
+        let max_w = 240.0;
+        let lines = wrap_text(
+            "St-Germain-des-Prés-en-Vallée-de-la-Loire",
+            max_w,
+            22.0,
+            true,
+        );
+        assert!(lines.len() >= 2);
+        for line in &lines {
+            assert!(
+                measure_text(line, 22.0, true) <= max_w + 1e-3,
+                "wrapped line `{line}` exceeded max_w={max_w}"
+            );
+        }
     }
 }

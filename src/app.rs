@@ -2542,12 +2542,15 @@ impl CampingApp {
             .legs
             .iter()
             .map(|leg| {
+                let from_disp = roadbook::abbreviate_place(&leg.from.name);
+                let to_disp = roadbook::abbreviate_place(&leg.to.name);
                 let camp_cards: Vec<_> = leg
                     .campsites
                     .iter()
                     .enumerate()
                     .map(|(c_idx, m)| {
                         let c = &m.campsite;
+                        let camp_name = roadbook::abbreviate_campsite_name(&c.name);
                         let stars = c
                             .stars
                             .map(|n| "★".repeat(usize::from(n)))
@@ -2558,8 +2561,8 @@ impl CampingApp {
                             m.detour_km,
                             m.side.short()
                         );
-                        let opening = c.opening_summary();
-                        let address = c.full_address();
+                        let opening = c.opening_summary().map(|o| roadbook::compact_opening(&o));
+                        let address = c.full_address().map(|a| roadbook::abbreviate_address(&a));
                         let phone_opt = c.phone.clone();
                         let camp_id_for_jump = c.id.clone();
                         let view_jump = view.clone();
@@ -2572,7 +2575,9 @@ impl CampingApp {
                                     .id(("rb-phone", (leg.index as u64) * 1000 + c_idx as u64))
                                     .flex()
                                     .items_center()
-                                    .gap(rems(0.25 * s))
+                                    .gap(rems(0.25 * hs))
+                                    .min_w_0()
+                                    .max_w_full()
                                     .cursor_pointer()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(camp_green)
@@ -2587,18 +2592,22 @@ impl CampingApp {
                                             app.say(format!("Copied {num}"), cx);
                                         });
                                     })
-                                    .child(icon(IconName::Phone).size(rems(0.72 * s)))
-                                    .child(phone)
+                                    .child(icon(IconName::Phone).size(rems(0.72 * hs)))
+                                    .child(div().min_w_0().max_w_full().child(phone))
                                     .into_any_element()
                             }
                             None => div()
+                                .min_w_0()
                                 .text_color(subtle)
-                                .child("No phone")
+                                .child("Sans tél.")
                                 .into_any_element(),
                         };
 
                         div()
                             .id(("rb-camp", (leg.index as u64) * 1000 + c_idx as u64))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(rems(0.2 * s))
@@ -2619,34 +2628,50 @@ impl CampingApp {
                             })
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
                                     .justify_between()
-                                    .gap(rems(0.4 * s))
+                                    .gap(rems(0.35 * hs))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_wrap()
                                             .items_center()
-                                            .gap(rems(0.35 * s))
+                                            .gap(rems(0.35 * hs))
                                             .min_w_0()
-                                            .child(
-                                                icon(IconName::Tent)
-                                                    .size(rems(0.82 * s))
-                                                    .text_color(camp_green),
-                                            )
+                                            .max_w_full()
                                             .child(
                                                 div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_size(rems(0.78 * s))
-                                                    .text_color(strong_ink)
-                                                    .child(c.name.clone()),
+                                                    .flex()
+                                                    .items_start()
+                                                    .gap(rems(0.3 * hs))
+                                                    .min_w_0()
+                                                    .max_w_full()
+                                                    .child(
+                                                        div().pt(px(2. * hs)).child(
+                                                            icon(IconName::Tent)
+                                                                .size(rems(0.82 * hs))
+                                                                .text_color(camp_green),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .max_w_full()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_size(rems(0.78 * s))
+                                                            .text_color(strong_ink)
+                                                            .child(camp_name),
+                                                    ),
                                             )
                                             .when(!stars.is_empty(), |row| {
                                                 row.child(
                                                     div()
-                                                        .text_size(rems(0.6875 * s))
+                                                        .flex_shrink_0()
+                                                        .text_size(rems(0.6875 * s.min(1.8)))
                                                         .text_color(star_amber)
                                                         .child(stars),
                                                 )
@@ -2654,20 +2679,22 @@ impl CampingApp {
                                             .when(c.municipal, |row| {
                                                 row.child(
                                                     div()
-                                                        .px(rems(0.3 * s))
+                                                        .flex_shrink_0()
+                                                        .px(rems(0.3 * hs))
                                                         .py(px(1.))
                                                         .rounded(px(3.))
                                                         .bg(badge_bg)
-                                                        .text_size(rems(0.625 * s))
+                                                        .text_size(rems(0.625 * s.min(1.8)))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(badge_text)
-                                                        .child("Municipal"),
+                                                        .child("Mun."),
                                                 )
                                             }),
                                     )
                                     .child(
                                         div()
-                                            .flex_shrink_0()
+                                            .min_w_0()
+                                            .max_w_full()
                                             .text_size(rems(0.6875 * s))
                                             .text_color(muted)
                                             .child(pos_label),
@@ -2675,23 +2702,36 @@ impl CampingApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap_x(rems(0.7 * s))
+                                    .gap_x(rems(0.65 * hs))
                                     .gap_y(rems(0.15 * s))
                                     .text_size(rems(0.7 * s))
                                     .text_color(muted)
                                     .child(phone_el)
                                     .when_some(opening, |row, open| {
-                                        row.child(format!("Open: {open}"))
-                                    })
-                                    .when_some(address, |row, addr| row.child(addr)),
+                                        row.child(div().min_w_0().max_w_full().child(open))
+                                    }),
                             )
+                            .when_some(address, |card, addr| {
+                                card.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(rems(0.7 * s))
+                                        .text_color(muted)
+                                        .child(addr),
+                                )
+                            })
                     })
                     .collect();
 
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .py(rems(0.55 * s))
@@ -2699,15 +2739,17 @@ impl CampingApp {
                     .border_color(row_divider)
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_baseline()
                             .justify_between()
-                            .gap(rems(0.55 * hs))
+                            .gap(rems(0.5 * hs))
                             .child(
                                 div()
-                                    .min_w(rems(1.45 * s))
+                                    .min_w(rems(1.4 * hs))
                                     .flex_shrink_0()
-                                    .text_size(rems(0.7 * s))
+                                    .text_size(rems(0.7 * hs))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(subtle)
                                     .child(format!("{:02}", leg.index)),
@@ -2717,37 +2759,42 @@ impl CampingApp {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(rems(0.45 * s))
+                                    .gap(rems(0.4 * hs))
                                     .min_w_0()
                                     .flex_1()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .max_w_full()
                                             .font_weight(FontWeight::BOLD)
                                             .text_size(rems(0.84 * s))
                                             .text_color(ink)
-                                            .child(leg.from.name.clone()),
+                                            .child(from_disp),
                                     )
                                     .child(
                                         icon(IconName::ArrowRight)
-                                            .size(rems(0.82 * s))
+                                            .size(rems(0.82 * s.min(1.8)))
                                             .text_color(accent),
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .max_w_full()
                                             .font_weight(FontWeight::BOLD)
                                             .text_size(rems(0.84 * s))
                                             .text_color(ink)
-                                            .child(leg.to.name.clone()),
+                                            .child(to_disp),
                                     )
                                     .child(
                                         icon(IconName::ArrowRight)
-                                            .size(rems(0.82 * s))
+                                            .size(rems(0.82 * s.min(1.8)))
                                             .text_color(accent),
                                     )
                                     .child(
                                         div()
-                                            .px(rems(0.45 * s))
-                                            .py(px(1.5 * s))
+                                            .flex_shrink_0()
+                                            .px(rems(0.45 * hs))
+                                            .py(px(1.5 * hs))
                                             .rounded(px(4.))
                                             .bg(pill_bg)
                                             .border_1()
@@ -2761,7 +2808,7 @@ impl CampingApp {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(rems(0.6875 * s))
+                                    .text_size(rems(0.6875 * hs))
                                     .text_color(subtle)
                                     .child(format!("km {:.1}", leg.cumulative_km)),
                             ),
@@ -2769,11 +2816,12 @@ impl CampingApp {
                     .when(!camp_cards.is_empty(), |stage| {
                         stage.child(
                             div()
-                                .ml(rems(1.9 * hs))
-                                .mt(rems(0.4 * s))
+                                .min_w_0()
+                                .ml(rems(1.4 * hs))
+                                .mt(rems(0.4 * hs))
                                 .flex()
                                 .flex_col()
-                                .gap(rems(0.32 * s))
+                                .gap(rems(0.32 * hs))
                                 .children(camp_cards),
                         )
                     })
@@ -2783,6 +2831,8 @@ impl CampingApp {
         let sheet = div()
             .w_full()
             .max_w(rems(50.))
+            .min_w_0()
+            .overflow_hidden()
             .mx_auto()
             .bg(paper_bg)
             .text_color(ink)
@@ -2795,6 +2845,8 @@ impl CampingApp {
             .flex_col()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .pb(rems(0.75 * hs))
                     .mb(rems(0.4 * hs))
                     .border_b_2()
@@ -2804,9 +2856,13 @@ impl CampingApp {
                     .gap(rems(0.25 * hs))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap(rems(0.5))
                             .text_size(rems(0.65 * hs))
                             .font_weight(FontWeight::BOLD)
                             .text_color(accent)
@@ -2819,6 +2875,8 @@ impl CampingApp {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(rems(1.2 * hs))
                             .font_weight(FontWeight::BOLD)
                             .text_color(strong_ink)
@@ -2826,6 +2884,8 @@ impl CampingApp {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(rems(0.72 * hs))
                             .text_color(muted)
                             .child(format!(
@@ -2838,16 +2898,27 @@ impl CampingApp {
                     )
                     .children(loading_hint),
             )
-            .child(div().flex().flex_col().children(stage_rows))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .children(stage_rows),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
                     .mt(rems(1.))
                     .pt(rems(0.55))
                     .border_t_1()
                     .border_color(paper_border)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(rems(0.5))
                     .text_size(rems(0.65))
                     .text_color(subtle)
                     .child(format!(
@@ -3693,27 +3764,6 @@ mod tests {
                 roadbook::to_printable_html(&rb, false),
             )
             .unwrap();
-
-            window
-                .update(&mut cx, |app, _, cx| {
-                    app.set_roadbook_font_percent(RoadbookFontPercent::nearest(160), cx);
-                })
-                .unwrap();
-            let bike_img = cx.capture_screenshot(any_window).unwrap();
-            bike_img.save(dir.join("04-roadbook-bike-160.png")).unwrap();
-            let rb_bike = window
-                .update(&mut cx, |app, _, cx| app.current_roadbook(cx).unwrap())
-                .unwrap();
-            fs::write(
-                dir.join("04-roadbook-bike-160.pdf"),
-                roadbook::to_pdf(&rb_bike),
-            )
-            .unwrap();
-            fs::write(
-                dir.join("04-roadbook-bike-160.html"),
-                roadbook::to_printable_html(&rb_bike, false),
-            )
-            .unwrap();
         }
         let (mut white_paper, mut green_accent, mut blue_accent) = (0usize, 0, 0);
         for y in sy(100)..sy(720) {
@@ -3734,6 +3784,57 @@ mod tests {
                 && blue_accent >= 800 * area_scale,
             "roadbook preview must render white printable sheet with blue stage accents and green campsite callouts (white={white_paper}, green={green_accent}, blue={blue_accent}, scale={area_scale})"
         );
+
+        // At max 220% zoom, long campsite names and addresses must stay strictly inside the white paper sheet!
+        window
+            .update(&mut cx, |app, _, cx| {
+                let mut long_matches = (*app.all_matches).clone();
+                if let Some(first) = long_matches.first_mut() {
+                    first.campsite.name =
+                        "Camping Municipal des Bords de la Loire de Saint-Dyé-sur-Loire".into();
+                    first.campsite.address =
+                        Some("24 Avenue du Général de Gaulle, Route Départementale 951".into());
+                }
+                app.all_matches = Arc::new(long_matches);
+                app.set_roadbook_font_percent(RoadbookFontPercent::MAX, cx);
+            })
+            .unwrap();
+        let max_img = cx.capture_screenshot(any_window).unwrap();
+        if let Some(dir) = &out {
+            max_img.save(dir.join("05-roadbook-bike-220.png")).unwrap();
+            let rb_max = window
+                .update(&mut cx, |app, _, cx| app.current_roadbook(cx).unwrap())
+                .unwrap();
+            fs::write(
+                dir.join("05-roadbook-bike-220.pdf"),
+                roadbook::to_pdf(&rb_max),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("05-roadbook-bike-220.html"),
+                roadbook::to_printable_html(&rb_max, false),
+            )
+            .unwrap();
+        }
+        // Sheet is max_w(50rem) = 800pt centered in 1180pt -> x in [190, 990].
+        // Verify desk margins outside [180, 1000] remain clean dark backdrop with zero overflow.
+        let desk_ref = max_img.get_pixel(sx(40), sy(250)).0;
+        let mut overflow_pixels = 0usize;
+        for y in sy(120)..sy(720) {
+            for x in (sx(20)..sx(175)).chain(sx(1005)..sx(1160)) {
+                let p = max_img.get_pixel(x, y).0;
+                let diff = (i16::from(p[0]) - i16::from(desk_ref[0])).abs()
+                    + (i16::from(p[1]) - i16::from(desk_ref[1])).abs()
+                    + (i16::from(p[2]) - i16::from(desk_ref[2])).abs();
+                if diff > 18 {
+                    overflow_pixels += 1;
+                }
+            }
+        }
+        assert_eq!(
+            overflow_pixels, 0,
+            "220% zoomed roadbook text must never overflow outside the white paper sheet margins"
+        );
     }
 
     #[gpui::test]
@@ -3749,6 +3850,7 @@ mod tests {
         let candidates = vec![
             Campsite {
                 phone: Some("+33 2 54 20 46 96".into()),
+                address: Some("10 Avenue du Général de Gaulle".into()),
                 city: Some("Chaumont-sur-Loire".into()),
                 stars: Some(3),
                 ..Campsite::fixture("c1", "Camping des Cèdres", 47.5179, 1.2481)
@@ -3812,13 +3914,15 @@ mod tests {
 
         let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap();
         assert!(copied.contains("Blois →"));
-        assert!(copied.contains("Camping des Cèdres"));
+        assert!(copied.contains("Camp. des Cèdres"));
+        assert!(copied.contains("10 av. du Gén. de Gaulle"));
 
         let printed_html = fs::read_to_string(&print_path).expect("printable HTML written");
         assert!(printed_html.contains("window.print()"));
         assert!(printed_html.contains("--s: 1.60"));
         assert!(printed_html.contains("Blois"));
-        assert!(printed_html.contains("Camping des Cèdres"));
+        assert!(printed_html.contains("Camp. des Cèdres"));
+        assert!(printed_html.contains("10 av. du Gén. de Gaulle"));
     }
 
     #[gpui::test]

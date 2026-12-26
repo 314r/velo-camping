@@ -96,7 +96,7 @@ fn build_query(coords: &[(f64, f64)], radius_m: u32) -> String {
     )
 }
 
-fn execute_overpass(
+pub(crate) fn execute_overpass(
     endpoints: &[&str],
     agent: &ureq::Agent,
     query: &str,

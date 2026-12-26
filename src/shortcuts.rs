@@ -17,6 +17,10 @@ const fn written(on_linux: &'static str, on_mac: &'static str) -> &'static str {
 }
 
 pub const OPEN_GPX: &str = written("Ctrl+O", "⌘O");
+pub const TAB_CAMPSITES: &str = written("Ctrl+1", "⌘1");
+pub const TAB_ROADBOOK: &str = written("Ctrl+2", "⌘2");
+pub const SWITCH_TABS: &str = written("Ctrl+1 / Ctrl+2", "⌘1 / ⌘2");
+pub const PRINT_ROADBOOK: &str = written("Ctrl+P", "⌘P");
 pub const FIND: &str = written("Ctrl+F", "⌘F");
 pub const PREVIOUS_NEXT: &str = written("Alt+↑ / Alt+↓", "⌥↑ / ⌥↓");
 pub const REFRESH: &str = written("Ctrl+R", "⌘R");
@@ -29,8 +33,10 @@ pub const TEXT_SIZE: &str = written("Ctrl+Plus, Ctrl+Minus, Ctrl+0", "⌘+, ⌘�
 pub const SHORTCUTS: &str = written("F1", "⌘/ or F1");
 pub const QUIT: &str = written("Ctrl+Q", "⌘Q");
 
-pub const ALL: [(&str, &str); 13] = [
+pub const ALL: [(&str, &str); 15] = [
     (OPEN_GPX, "Open GPX file"),
+    (SWITCH_TABS, "Switch Campsites / Roadbook tab"),
+    (PRINT_ROADBOOK, "Print roadbook"),
     (FIND, "Filter campsites"),
     (PREVIOUS_NEXT, "Previous / next campsite"),
     (COPY_PHONE, "Copy selected phone number"),

@@ -1,6 +1,7 @@
 pub mod datatourisme;
 pub mod geocode;
 pub mod overpass;
+pub mod places;
 
 use crate::{
     campsite::{Campsite, MatchedCampsite, match_campsites_to_track},

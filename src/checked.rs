@@ -30,6 +30,46 @@ impl Default for TextPercent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoadbookFontPercent(u32);
+
+impl RoadbookFontPercent {
+    pub const MIN: Self = Self(80);
+    pub const MAX: Self = Self(220);
+    const STEP: u32 = 10;
+    pub const PRESETS: [(u32, &'static str); 6] = [
+        (80, "Compact (80%)"),
+        (100, "Standard (100%)"),
+        (120, "Large (120%)"),
+        (150, "Bike — Handlebar (150%)"),
+        (180, "Bike — Extra Large (180%)"),
+        (200, "Bike — Max (200%)"),
+    ];
+
+    pub fn nearest(percent: u32) -> Self {
+        let steps = percent.saturating_add(Self::STEP / 2) / Self::STEP;
+        Self((steps * Self::STEP).clamp(Self::MIN.0, Self::MAX.0))
+    }
+
+    pub fn larger(self) -> Self {
+        Self::nearest(self.0 + Self::STEP)
+    }
+
+    pub fn smaller(self) -> Self {
+        Self::nearest(self.0 - Self::STEP)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for RoadbookFontPercent {
+    fn default() -> Self {
+        Self(100)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextScale(f32);
 
@@ -99,6 +139,17 @@ mod tests {
         assert_eq!(TextPercent::nearest(999).get(), 200);
         assert_eq!(TextPercent::default().larger().get(), 110);
         assert_eq!(TextPercent::default().smaller().get(), 90);
+    }
+
+    #[test]
+    fn roadbook_font_percent_snaps_and_clamps() {
+        assert_eq!(RoadbookFontPercent::default().get(), 100);
+        assert_eq!(RoadbookFontPercent::nearest(154).get(), 150);
+        assert_eq!(RoadbookFontPercent::nearest(155).get(), 160);
+        assert_eq!(RoadbookFontPercent::nearest(20).get(), 80);
+        assert_eq!(RoadbookFontPercent::nearest(999).get(), 220);
+        assert_eq!(RoadbookFontPercent::default().larger().get(), 110);
+        assert_eq!(RoadbookFontPercent::default().smaller().get(), 90);
     }
 
     #[test]

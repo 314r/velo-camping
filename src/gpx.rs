@@ -79,11 +79,19 @@ struct SegmentChunk {
     cos_lat: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpxWaypoint {
+    pub lat: f64,
+    pub lon: f64,
+    pub name: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct GpxTrack {
     pub name: String,
     pub path: PathBuf,
     pub points: Vec<TrackPoint>,
+    pub waypoints: Vec<GpxWaypoint>,
     pub total_km: f64,
     pub bbox: BBox,
     pub fingerprint: String,
@@ -171,12 +179,18 @@ pub fn parse_gpx(xml: &str, fallback_name: &str) -> Result<GpxTrack, GpxError> {
 
     let mut name: Option<String> = None;
     let mut raw_segments: Vec<Vec<(f64, f64, Option<f64>)>> = Vec::new();
+    let mut waypoints: Vec<GpxWaypoint> = Vec::new();
 
     for child in root.children().filter(|n| n.is_element()) {
         match child.tag_name().name() {
             "metadata" => {
                 if name.is_none() {
                     name = child_text(child, "name");
+                }
+            }
+            "wpt" => {
+                if let Some(wpt) = parse_waypoint(child) {
+                    waypoints.push(wpt);
                 }
             }
             "trk" => {
@@ -253,10 +267,25 @@ pub fn parse_gpx(xml: &str, fallback_name: &str) -> Result<GpxTrack, GpxError> {
         path: PathBuf::new(),
         total_km: cumulative_km,
         points,
+        waypoints,
         bbox,
         fingerprint,
         chunks,
     })
+}
+
+fn parse_waypoint(node: roxmltree::Node<'_, '_>) -> Option<GpxWaypoint> {
+    let lat: f64 = node.attribute("lat")?.trim().parse().ok()?;
+    let lon: f64 = node.attribute("lon")?.trim().parse().ok()?;
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
+        return None;
+    }
+    let name = child_text(node, "name")?;
+    Some(GpxWaypoint { lat, lon, name })
 }
 
 fn child_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {
@@ -426,6 +455,125 @@ impl GpxTrack {
             detour_km,
             side,
         })
+    }
+
+    pub fn project_all_passes(
+        &self,
+        lat: f64,
+        lon: f64,
+        max_radius_km: f64,
+        min_separation_km: f64,
+    ) -> Vec<RouteMatch> {
+        if self.points.is_empty() || !self.bbox.contains_padded(lat, lon, max_radius_km) {
+            return Vec::new();
+        }
+        if self.points.len() == 1 {
+            let p = self.points[0];
+            let d = haversine_km(lat, lon, p.lat, p.lon);
+            return if d <= max_radius_km {
+                vec![RouteMatch {
+                    route_km: 0.0,
+                    detour_km: d,
+                    side: Side::OnRoute,
+                }]
+            } else {
+                Vec::new()
+            };
+        }
+
+        let max_sq = max_radius_km * max_radius_km;
+        let query_cos = lat.to_radians().cos().max(0.01);
+        let scale_x = KM_PER_DEG_LAT * query_cos;
+        let scale_y = KM_PER_DEG_LAT;
+        let px = lon * scale_x;
+        let py = lat * scale_y;
+
+        let mut passes: Vec<RouteMatch> = Vec::new();
+
+        for chunk in &self.chunks {
+            if !chunk
+                .bbox
+                .contains_padded_with_cos(lat, lon, max_radius_km, chunk.cos_lat)
+            {
+                continue;
+            }
+            for i in chunk.start_idx..chunk.end_idx {
+                let a = self.points[i];
+                let b = self.points[i + 1];
+                if a.segment != b.segment {
+                    continue;
+                }
+                let ax = a.lon * scale_x;
+                let ay = a.lat * scale_y;
+                let abx = b.lon * scale_x - ax;
+                let aby = b.lat * scale_y - ay;
+                let apx = px - ax;
+                let apy = py - ay;
+                let ab_len_sq = abx * abx + aby * aby;
+                let t = if ab_len_sq <= 1e-12 {
+                    0.0
+                } else {
+                    ((apx * abx + apy * aby) / ab_len_sq).clamp(0.0, 1.0)
+                };
+                let dx = px - (ax + t * abx);
+                let dy = py - (ay + t * aby);
+                let detour_sq = dx * dx + dy * dy;
+                if detour_sq > max_sq {
+                    continue;
+                }
+                let detour_km = detour_sq.sqrt();
+                let route_km = a.cumulative_km + t * (b.cumulative_km - a.cumulative_km);
+                let cross = abx * apy - aby * apx;
+                let side = if detour_km < 0.05 || ab_len_sq <= 1e-12 {
+                    Side::OnRoute
+                } else if cross > 0.0 {
+                    Side::Left
+                } else {
+                    Side::Right
+                };
+                let candidate = RouteMatch {
+                    route_km,
+                    detour_km,
+                    side,
+                };
+                if let Some(last) = passes.last_mut()
+                    && (candidate.route_km - last.route_km).abs() < min_separation_km
+                {
+                    if candidate.detour_km < last.detour_km {
+                        *last = candidate;
+                    }
+                } else {
+                    passes.push(candidate);
+                }
+            }
+        }
+        passes
+    }
+
+    pub fn point_at_km(&self, target_km: f64) -> Option<(f64, f64)> {
+        let first = self.points.first()?;
+        if self.points.len() == 1 || target_km <= 0.0 {
+            return Some((first.lat, first.lon));
+        }
+        let last = self.points.last()?;
+        if target_km >= self.total_km {
+            return Some((last.lat, last.lon));
+        }
+        let idx = self
+            .points
+            .partition_point(|p| p.cumulative_km < target_km)
+            .min(self.points.len() - 1);
+        if idx == 0 {
+            return Some((first.lat, first.lon));
+        }
+        let a = self.points[idx - 1];
+        let b = self.points[idx];
+        let span = b.cumulative_km - a.cumulative_km;
+        if span <= 1e-9 || a.segment != b.segment {
+            return Some((b.lat, b.lon));
+        }
+        let t = ((target_km - a.cumulative_km) / span).clamp(0.0, 1.0);
+        Some((a.lat + t * (b.lat - a.lat), a.lon + t * (b.lon - a.lon)))
     }
 
     pub fn simplified_chunks(
@@ -619,5 +767,29 @@ mod tests {
         }
         let total_pts: usize = chunks.iter().map(Vec::len).sum();
         assert!(total_pts < 260);
+    }
+
+    #[test]
+    fn parses_waypoints_interpolates_km_and_projects_multiple_passes() {
+        let gpx = r#"<gpx version="1.1">
+            <wpt lat="47.9000" lon="2.0000"><name>Midpoint Town</name></wpt>
+            <trk><trkseg>
+                <trkpt lat="47.9000" lon="1.9000"/>
+                <trkpt lat="47.9000" lon="2.1000"/>
+                <trkpt lat="47.9000" lon="1.9000"/>
+            </trkseg></trk>
+        </gpx>"#;
+        let track = parse_gpx(gpx, "out-and-back").unwrap();
+        assert_eq!(track.waypoints.len(), 1);
+        assert_eq!(track.waypoints[0].name, "Midpoint Town");
+
+        let mid = track.point_at_km(track.total_km * 0.25).unwrap();
+        assert!((mid.0 - 47.9).abs() < 1e-4);
+        assert!((mid.1 - 2.0).abs() < 1e-3);
+
+        let passes = track.project_all_passes(47.9000, 2.0000, 1.0, 5.0);
+        assert_eq!(passes.len(), 2);
+        assert!((passes[0].route_km - track.total_km * 0.25).abs() < 0.2);
+        assert!((passes[1].route_km - track.total_km * 0.75).abs() < 0.2);
     }
 }

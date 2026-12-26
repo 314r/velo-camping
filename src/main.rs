@@ -10,6 +10,7 @@ mod look;
 mod macos;
 mod map;
 mod query;
+mod roadbook;
 mod settings;
 mod shortcuts;
 mod sources;

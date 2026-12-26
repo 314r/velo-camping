@@ -59,17 +59,17 @@ Replay a counterexample directly against `QueryTracker` in `src/query.rs` (one c
 | `src/query.rs` | `fail_dt_sync` | FailDtSync | `455373ea6efa` |
 | `src/query.rs` | `current_displayed_matches` | DisplayedMatchesCurrentParams and IdleDisplaysLatestDt | `2048df5c317d` |
 | `src/query.rs` | `displayed_params` | Left out: test-only getter for DisplayedMatchesCurrentParams | `f40f13e0d0a5` |
-| `src/app.rs` | `new` | Init: initializes QueryTracker from initial cache | `2a7b02d8bdc3` |
+| `src/app.rs` | `new` | Init: initializes QueryTracker from initial cache | `b42a3ee98f63` |
 | `src/app.rs` | `is_datatourisme_syncing` | dt_syncing | `0a196546141d` |
 | `src/app.rs` | `start_datatourisme_sync` | StartDtSync, FinishDtSync, FailDtSync | `5ebf756e07d8` |
-| `src/app.rs` | `open_gpx_path` | OpenGpx | `b776bd3a7596` |
+| `src/app.rs` | `open_gpx_path` | OpenGpx | `13b6d8a0e274` |
 | `src/app.rs` | `current_query_params` | Params tuple construction | `61fb168f5db5` |
 | `src/app.rs` | `run_corridor_query` | OpenGpx, ChangeRadius, ToggleCampervan, ManualRefresh | `8c9406999164` |
 | `src/app.rs` | `spawn_query_task` | StartQueryWith, FinishQuery, FailQuery | `4cb25a4130ef` |
 | `src/app.rs` | `set_radius` | ChangeRadius | `fcabafd7c09a` |
 | `src/app.rs` | `set_exclude_campervan_only` | ToggleCampervan | `d4b7d03e11d4` |
 | `src/app.rs` | `load_track_for_test` | Left out: synchronous test helper | `186d0bfbb64f` |
-| `src/app.rs` | `top_bar` | Left out: reads is_loading for Refresh button disabled state | `975c1ee94185` |
+| `src/app.rs` | `top_bar` | Left out: reads is_loading for Refresh button disabled state | `dfca35e00f70` |
 | `src/app.rs` | `left_pane` | Left out: reads is_loading and current_displayed_matches for empty message | `644ce06ffdc7` |
 | `src/app.rs` | `footer` | Left out: reads is_loading for status text | `b7e6568822c1` |
-| `src/app.rs` | `render` | Left out: binds RefreshData action to run_corridor_query(true) | `431e90722ab5` |
+| `src/app.rs` | `render` | Left out: binds RefreshData action to run_corridor_query(true) | `19d18b6d8027` |

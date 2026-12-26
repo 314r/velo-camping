@@ -1,4 +1,4 @@
-use crate::checked::{RadiusKm, TextPercent, TextScale};
+use crate::checked::{RadiusKm, RoadbookFontPercent, TextPercent, TextScale};
 use serde::Deserialize;
 use std::{
     env, fmt,
@@ -79,6 +79,7 @@ pub struct Config {
     pub cache_dir: PathBuf,
     pub theme: ThemeMode,
     pub text_percent: TextPercent,
+    pub roadbook_font_percent: RoadbookFontPercent,
     pub radius: RadiusKm,
     pub show_map_tiles: bool,
     pub exclude_campervan_only: bool,
@@ -90,6 +91,7 @@ pub struct Config {
 struct FileConfig {
     theme: Option<ThemeMode>,
     text_percent: Option<u32>,
+    roadbook_font_percent: Option<u32>,
     radius_km: Option<f64>,
     show_map_tiles: Option<bool>,
     exclude_campervan_only: Option<bool>,
@@ -120,6 +122,10 @@ impl Config {
                 .text_percent
                 .map(TextPercent::nearest)
                 .unwrap_or_default(),
+            roadbook_font_percent: file
+                .roadbook_font_percent
+                .map(RoadbookFontPercent::nearest)
+                .unwrap_or_default(),
             radius: file.radius_km.map(RadiusKm::clamped).unwrap_or_default(),
             show_map_tiles: file.show_map_tiles.unwrap_or(true),
             exclude_campervan_only: file.exclude_campervan_only.unwrap_or(true),
@@ -135,6 +141,7 @@ impl Config {
             cache_dir: root.join("cache"),
             theme: ThemeMode::default(),
             text_percent: TextPercent::default(),
+            roadbook_font_percent: RoadbookFontPercent::default(),
             radius: RadiusKm::default(),
             show_map_tiles: false,
             exclude_campervan_only: true,
@@ -154,6 +161,14 @@ impl Config {
         self.cache_dir.join("overpass")
     }
 
+    pub fn places_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("places")
+    }
+
+    pub fn roadbook_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("roadbook")
+    }
+
     pub fn tiles_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("tiles")
     }
@@ -166,6 +181,14 @@ impl Config {
     pub fn set_text_percent(&mut self, percent: TextPercent) -> io::Result<()> {
         self.text_percent = percent;
         self.save("text_percent", Some(i64::from(percent.get()).into()))
+    }
+
+    pub fn set_roadbook_font_percent(&mut self, percent: RoadbookFontPercent) -> io::Result<()> {
+        self.roadbook_font_percent = percent;
+        self.save(
+            "roadbook_font_percent",
+            Some(i64::from(percent.get()).into()),
+        )
     }
 
     pub fn set_radius(&mut self, radius: RadiusKm) -> io::Result<()> {
@@ -301,6 +324,8 @@ mod tests {
         assert!(cfg.show_map_tiles);
 
         cfg.set_theme(ThemeMode::Dark).unwrap();
+        cfg.set_roadbook_font_percent(RoadbookFontPercent::nearest(160))
+            .unwrap();
         cfg.set_radius(RadiusKm::clamped(10.0)).unwrap();
         cfg.set_export_format(ExportFormat::Gpx).unwrap();
 
@@ -312,6 +337,7 @@ mod tests {
             Config::load_from(path, dir.path().join("data"), dir.path().join("cache"));
         assert_eq!(problem, None);
         assert_eq!(reloaded.theme, ThemeMode::Dark);
+        assert_eq!(reloaded.roadbook_font_percent.get(), 160);
         assert_eq!(reloaded.radius.get(), 10.0);
         assert_eq!(reloaded.export_format, ExportFormat::Gpx);
     }

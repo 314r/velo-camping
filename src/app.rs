@@ -4,7 +4,7 @@ use crate::{
         Campsite, MatchedCampsite, MonthDay, OpenStatus, StarFilter, match_campsites_to_track,
         month_full, month_short, normalize_ascii_lower, parse_user_day_month,
     },
-    checked::{RadiusKm, TextPercent},
+    checked::{RadiusKm, RoadbookFontPercent, TextPercent},
     config::{Config, ExportFormat, ThemeMode},
     desktop::{self, Desktop},
     export,
@@ -13,6 +13,7 @@ use crate::{
     macos,
     map::{MapEvent, MapView},
     query::{QueryParams, QueryTicket, QueryTracker},
+    roadbook::{self, NamedPlace, Roadbook},
     settings::{self, SettingsWindow},
     shortcuts::{self, primary},
     sources::{
@@ -28,9 +29,9 @@ use crate::{
 };
 use gpui::{
     Anchor, App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    IntoElement, KeyBinding, MouseButton, PathPromptOptions, Render, ScrollStrategy, SharedString,
-    Styled, Subscription, Task, UniformListScrollHandle, Window, WindowHandle, div, prelude::*, px,
-    rems, transparent_black, uniform_list,
+    IntoElement, KeyBinding, MouseButton, PathPromptOptions, Render, ScrollHandle, ScrollStrategy,
+    SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window, WindowHandle, div,
+    prelude::*, px, rems, rgb, transparent_black, uniform_list,
 };
 use std::{
     fs, io,
@@ -47,6 +48,9 @@ gpui::actions!(
     camping,
     [
         OpenGpx,
+        ShowCampsitesTab,
+        ShowRoadbookTab,
+        PrintRoadbook,
         FindCampsite,
         PreviousCampsite,
         NextCampsite,
@@ -73,6 +77,9 @@ pub fn init(cx: &mut App) {
     let context = Some(KEY_CONTEXT);
     cx.bind_keys([
         KeyBinding::new(primary!("o"), OpenGpx, context),
+        KeyBinding::new(primary!("1"), ShowCampsitesTab, context),
+        KeyBinding::new(primary!("2"), ShowRoadbookTab, context),
+        KeyBinding::new(primary!("p"), PrintRoadbook, context),
         KeyBinding::new(primary!("f"), FindCampsite, context),
         KeyBinding::new("alt-up", PreviousCampsite, context),
         KeyBinding::new("alt-down", NextCampsite, context),
@@ -209,15 +216,25 @@ enum DataTourismeState {
     Error(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ActiveTab {
+    #[default]
+    Campsites,
+    Roadbook,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenMenu {
     Radius,
     Export,
     Opening,
+    RoadbookStep,
+    RoadbookFont,
 }
 
 pub struct CampingApp {
     config: Config,
+    active_tab: ActiveTab,
     track: Option<Arc<GpxTrack>>,
     all_matches: Arc<Vec<MatchedCampsite>>,
     selected_id: Option<String>,
@@ -235,6 +252,16 @@ pub struct CampingApp {
     datatourisme_campsites: Arc<Vec<Campsite>>,
     datatourisme_state: DataTourismeState,
     datatourisme_task: Option<Task<()>>,
+    roadbook_step_km: f64,
+    roadbook_show_campsites: bool,
+    roadbook_use_filters: bool,
+    roadbook_scroll: ScrollHandle,
+    places: Arc<Vec<NamedPlace>>,
+    places_fingerprint: Option<String>,
+    places_generation: u64,
+    places_loading: bool,
+    places_warning: Option<SharedString>,
+    places_task: Option<Task<()>>,
     map: Entity<MapView>,
     list_scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -312,6 +339,7 @@ impl CampingApp {
 
         let mut this = Self {
             config,
+            active_tab: ActiveTab::Campsites,
             track: None,
             all_matches: Arc::new(Vec::new()),
             selected_id: None,
@@ -329,6 +357,16 @@ impl CampingApp {
             datatourisme_campsites: dt_campsites,
             datatourisme_state: dt_state,
             datatourisme_task: None,
+            roadbook_step_km: roadbook::DEFAULT_STEP_KM,
+            roadbook_show_campsites: true,
+            roadbook_use_filters: true,
+            roadbook_scroll: ScrollHandle::new(),
+            places: Arc::new(Vec::new()),
+            places_fingerprint: None,
+            places_generation: 0,
+            places_loading: false,
+            places_warning: None,
+            places_task: None,
             map,
             list_scroll: UniformListScrollHandle::new(),
             focus_handle,
@@ -470,9 +508,11 @@ impl CampingApp {
 
     pub fn clear_caches(&mut self, cx: &mut Context<Self>) {
         let _ = fs::remove_dir_all(self.config.overpass_cache_dir());
+        let _ = fs::remove_dir_all(self.config.places_cache_dir());
+        let _ = fs::remove_dir_all(self.config.roadbook_cache_dir());
         let _ = fs::remove_dir_all(self.config.tiles_cache_dir());
         self.map.update(cx, |map, cx| map.clear_tile_memory(cx));
-        self.say("Cleared Overpass and map tile caches", cx);
+        self.say("Cleared Overpass, roadbook, and map tile caches", cx);
     }
 
     fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -599,15 +639,251 @@ impl CampingApp {
                 let track = Arc::new(track);
                 self.problem = None;
                 self.track = Some(track.clone());
+                self.reset_places_state();
                 self.map
                     .update(cx, |map, cx| map.set_track(Some(track), cx));
                 self.run_corridor_query(false, cx);
+                if self.active_tab == ActiveTab::Roadbook {
+                    self.ensure_places_loaded(false, cx);
+                }
             }
             Err(err) => {
                 self.problem = Some(err.to_string().into());
                 cx.notify();
             }
         }
+    }
+
+    fn reset_places_state(&mut self) {
+        self.places_generation = self.places_generation.wrapping_add(1);
+        self.places = Arc::new(Vec::new());
+        self.places_fingerprint = None;
+        self.places_loading = false;
+        self.places_warning = None;
+        self.places_task = None;
+    }
+
+    fn set_active_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
+        self.open_menu = None;
+        if tab == ActiveTab::Roadbook {
+            self.ensure_places_loaded(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn ensure_places_loaded(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
+        let same_track = self.places_fingerprint.as_deref() == Some(track.fingerprint.as_str());
+        if !force_refresh
+            && same_track
+            && (self.places_loading || !self.places.is_empty() || self.places_warning.is_none())
+        {
+            return;
+        }
+
+        self.places_generation = self.places_generation.wrapping_add(1);
+        let generation = self.places_generation;
+        self.places_fingerprint = Some(track.fingerprint.clone());
+        self.places_loading = true;
+        self.places_warning = None;
+        let cache_dir = self.config.places_cache_dir();
+        cx.notify();
+
+        self.places_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    sources::places::fetch_track_places(&track, &cache_dir, force_refresh)
+                })
+                .await;
+
+            this.update(cx, |app, cx| {
+                if app.places_generation != generation {
+                    return;
+                }
+                app.places_loading = false;
+                app.places_task = None;
+                match outcome {
+                    Ok(res) => {
+                        app.places = Arc::new(res.places);
+                        app.places_warning = res.warning.map(Into::into);
+                        if force_refresh {
+                            app.say(
+                                format!("Updated roadbook ({} places found)", app.places.len()),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        app.places_warning = Some(
+                            format!("Could not load place names ({err}); using fallback markers.")
+                                .into(),
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    #[cfg(test)]
+    pub fn set_places_for_test(&mut self, places: Vec<NamedPlace>, cx: &mut Context<Self>) {
+        self.places_generation = self.places_generation.wrapping_add(1);
+        self.places = Arc::new(places);
+        self.places_fingerprint = self.track.as_ref().map(|t| t.fingerprint.clone());
+        self.places_loading = false;
+        self.places_warning = None;
+        self.places_task = None;
+        cx.notify();
+    }
+
+    fn roadbook_campsites(&self, cx: &App) -> Vec<MatchedCampsite> {
+        if !self.roadbook_show_campsites {
+            return Vec::new();
+        }
+        if self.roadbook_use_filters {
+            self.visible_matches(cx)
+        } else {
+            (*self.all_matches).clone()
+        }
+    }
+
+    fn current_roadbook(&self, cx: &App) -> Option<Roadbook> {
+        let track = self.track.as_ref()?;
+        let campsites = self.roadbook_campsites(cx);
+        Some(
+            roadbook::build_roadbook(
+                track,
+                &self.places,
+                &campsites,
+                self.roadbook_step_km,
+                self.config.radius.get(),
+            )
+            .with_font_percent(self.config.roadbook_font_percent),
+        )
+    }
+
+    fn copy_roadbook_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(rb) = self.current_roadbook(cx) else {
+            return;
+        };
+        let md = roadbook::to_markdown(&rb);
+        cx.write_to_clipboard(ClipboardItem::new_string(md));
+        self.say(
+            format!(
+                "Copied roadbook ({} stages, {} campsites) to clipboard",
+                rb.legs.len(),
+                rb.total_campsites
+            ),
+            cx,
+        );
+    }
+
+    fn print_roadbook(&mut self, cx: &mut Context<Self>) {
+        let Some(rb) = self.current_roadbook(cx) else {
+            return;
+        };
+        let html = roadbook::to_printable_html(&rb, true);
+        let dir = self.config.roadbook_cache_dir();
+        let filename = "roadbook-print.html";
+        match crate::config::write_atomically(&dir, filename, html.as_bytes()) {
+            Ok(()) => {
+                let path = dir.join(filename);
+                cx.open_url(&roadbook::file_url(&path));
+                self.say("Opened printable roadbook in browser print dialog", cx);
+            }
+            Err(err) => {
+                self.problem = Some(format!("Could not prepare printable roadbook: {err}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn save_roadbook_pdf(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
+        let Some(rb) = self.current_roadbook(cx) else {
+            return;
+        };
+        let bytes = roadbook::to_pdf(&rb);
+        let suggested = roadbook::suggested_filename(&track, "pdf");
+        let dir = track
+            .path
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::config::home_dir);
+        let stages = rb.legs.len();
+
+        let answer = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(dest))) = answer.await {
+                let write_res = fs::write(&dest, bytes);
+                this.update(cx, |app, cx| match write_res {
+                    Ok(()) => {
+                        let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                        app.say(
+                            format!("Saved printable roadbook PDF ({stages} stages) to {name}"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        app.problem = Some(format!("PDF export failed: {err}").into());
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn save_roadbook_html(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
+        let Some(rb) = self.current_roadbook(cx) else {
+            return;
+        };
+        let html = roadbook::to_printable_html(&rb, false);
+        let suggested = roadbook::suggested_filename(&track, "html");
+        let dir = track
+            .path
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::config::home_dir);
+        let stages = rb.legs.len();
+
+        let answer = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(dest))) = answer.await {
+                let write_res = fs::write(&dest, html);
+                this.update(cx, |app, cx| match write_res {
+                    Ok(()) => {
+                        let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                        app.say(
+                            format!("Saved printable roadbook HTML ({stages} stages) to {name}"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        app.problem = Some(format!("HTML export failed: {err}").into());
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     #[cfg(test)]
@@ -974,6 +1250,17 @@ impl CampingApp {
         self.report_setting(res, cx);
     }
 
+    pub fn set_roadbook_font_percent(
+        &mut self,
+        percent: RoadbookFontPercent,
+        cx: &mut Context<Self>,
+    ) {
+        if percent != self.config.roadbook_font_percent {
+            let res = self.config.set_roadbook_font_percent(percent);
+            self.report_setting(res, cx);
+        }
+    }
+
     pub fn set_radius(&mut self, radius: RadiusKm, _: &mut Window, cx: &mut Context<Self>) {
         if (radius.get() - self.config.radius.get()).abs() < 1e-6 {
             return;
@@ -1074,6 +1361,7 @@ impl CampingApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
+        let corners = cx.corners();
         let has_track = self.track.is_some();
 
         let open_btn = with_tooltip(
@@ -1095,7 +1383,7 @@ impl CampingApp {
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.bright)
                         .truncate()
-                        .max_w(rems(16.))
+                        .max_w(rems(14.))
                         .child(track.name.clone()),
                 )
                 .child(
@@ -1105,6 +1393,59 @@ impl CampingApp {
                         .child(format!("{:.1} km", track.total_km)),
                 )
         });
+
+        let tab_switcher = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(corners.md)
+            .border_1()
+            .border_color(t.divider())
+            .bg(t.normal_fill())
+            .child(with_tooltip(
+                button(
+                    "tab-campsites",
+                    "",
+                    if self.active_tab == ActiveTab::Campsites {
+                        ButtonVariant::Accent
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    cx,
+                )
+                .accessibility_label("Campsites")
+                .h(rems(1.625))
+                .px(rems(0.55))
+                .child(icon(IconName::Tent).size(rems(0.85)))
+                .child("Campsites")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_active_tab(ActiveTab::Campsites, cx);
+                })),
+                format!("Campsites & map ({})", shortcuts::TAB_CAMPSITES),
+            ))
+            .child(with_tooltip(
+                button(
+                    "tab-roadbook",
+                    "",
+                    if self.active_tab == ActiveTab::Roadbook {
+                        ButtonVariant::Accent
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    cx,
+                )
+                .accessibility_label("Roadbook")
+                .h(rems(1.625))
+                .px(rems(0.55))
+                .child(icon(IconName::BookOpen).size(rems(0.85)))
+                .child("Roadbook")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_active_tab(ActiveTab::Roadbook, cx);
+                })),
+                format!("Printable roadbook ({})", shortcuts::TAB_ROADBOOK),
+            ));
 
         let radius_items: Vec<MenuItem> = RadiusKm::PRESETS
             .iter()
@@ -1158,13 +1499,20 @@ impl CampingApp {
         );
 
         let refresh_btn = has_track.then(|| {
+            let busy = self.query.is_loading()
+                || (self.active_tab == ActiveTab::Roadbook && self.places_loading);
             with_tooltip(
                 button("refresh-overpass", "", ButtonVariant::Secondary, cx)
                     .h(rems(1.875))
-                    .disabled(self.query.is_loading())
+                    .disabled(busy)
                     .accessibility_label("Refresh campsite query")
                     .child(icon(IconName::Refresh).size(rems(0.95)))
-                    .on_click(cx.listener(|this, _, _, cx| this.run_corridor_query(true, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.run_corridor_query(true, cx);
+                        if this.active_tab == ActiveTab::Roadbook {
+                            this.ensure_places_loaded(true, cx);
+                        }
+                    })),
                 format!("Refresh Overpass query ({})", shortcuts::REFRESH),
             )
         });
@@ -1227,6 +1575,7 @@ impl CampingApp {
                     .child(open_btn)
                     .children(track_summary),
             )
+            .child(tab_switcher)
             .child(
                 div()
                     .flex()
@@ -1892,6 +2241,700 @@ impl CampingApp {
             )
     }
 
+    fn roadbook_bar(
+        &mut self,
+        roadbook: &Roadbook,
+        visible_count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = cx.theme().clone();
+        let total_camps = self.all_matches.len();
+        let filters_active = self.has_active_filters(cx);
+
+        let step_items: Vec<MenuItem> = roadbook::STEP_PRESETS
+            .iter()
+            .map(|&km| {
+                let active = (self.roadbook_step_km - km).abs() < 0.05;
+                MenuItem::new(format!("Every {}", roadbook::format_step_label(km))).checked(active)
+            })
+            .collect();
+        let step_menu = menu(
+            "roadbook-step-menu",
+            filter_pill(
+                "roadbook-step-trigger",
+                format!(
+                    "Step: {}",
+                    roadbook::format_step_label(self.roadbook_step_km)
+                ),
+                false,
+                cx,
+            )
+            .px(rems(0.5))
+            .child(icon(IconName::ChevronDown).size(rems(0.8))),
+            step_items,
+            cx.listener(|this, &idx, _, cx| {
+                if let Some(&km) = roadbook::STEP_PRESETS.get(idx) {
+                    this.roadbook_step_km = km;
+                    cx.notify();
+                }
+            }),
+        )
+        .anchor(Anchor::TopLeft)
+        .open(self.open_menu == Some(OpenMenu::RoadbookStep))
+        .on_open_change(cx.listener(|this, open, _, cx| {
+            this.set_menu_open(OpenMenu::RoadbookStep, *open, cx);
+        }));
+
+        let camps_toggle = with_tooltip(
+            filter_pill(
+                "roadbook-toggle-campsites",
+                format!("Campsites ({})", roadbook.total_campsites),
+                self.roadbook_show_campsites,
+                cx,
+            )
+            .px(rems(0.5))
+            .child(icon(IconName::Tent).size(rems(0.75)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.roadbook_show_campsites = !this.roadbook_show_campsites;
+                cx.notify();
+            })),
+            "Interleave corridor campsites between stages",
+        );
+
+        let filter_scope = (self.roadbook_show_campsites && filters_active).then(|| {
+            let label = if self.roadbook_use_filters {
+                format!("Filtered ({visible_count}/{total_camps})")
+            } else {
+                format!("All ({total_camps})")
+            };
+            with_tooltip(
+                filter_pill(
+                    "roadbook-filter-scope",
+                    label,
+                    self.roadbook_use_filters,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.roadbook_use_filters = !this.roadbook_use_filters;
+                    cx.notify();
+                })),
+                "Toggle between active campsite filters and all corridor campsites",
+            )
+        });
+
+        let font_pct = self.config.roadbook_font_percent;
+        let font_items: Vec<MenuItem> = RoadbookFontPercent::PRESETS
+            .iter()
+            .map(|&(pct, label)| MenuItem::new(label).checked(font_pct.get() == pct))
+            .collect();
+        let font_menu = menu(
+            "roadbook-font-menu",
+            filter_pill(
+                "roadbook-font-trigger",
+                format!("Text: {}%", font_pct.get()),
+                font_pct != RoadbookFontPercent::default(),
+                cx,
+            )
+            .px(rems(0.45))
+            .child(icon(IconName::ChevronDown).size(rems(0.8))),
+            font_items,
+            cx.listener(|this, &idx, _, cx| {
+                if let Some(&(pct, _)) = RoadbookFontPercent::PRESETS.get(idx) {
+                    this.set_roadbook_font_percent(RoadbookFontPercent::nearest(pct), cx);
+                }
+            }),
+        )
+        .anchor(Anchor::TopLeft)
+        .open(self.open_menu == Some(OpenMenu::RoadbookFont))
+        .on_open_change(cx.listener(|this, open, _, cx| {
+            this.set_menu_open(OpenMenu::RoadbookFont, *open, cx);
+        }));
+
+        let font_controls = div()
+            .flex()
+            .items_center()
+            .gap(rems(0.2))
+            .child(with_tooltip(
+                button("roadbook-font-smaller", "−", ButtonVariant::Outline, cx)
+                    .h(rems(1.65))
+                    .w(rems(1.65))
+                    .p_0()
+                    .text_size(rems(0.75))
+                    .disabled(font_pct == RoadbookFontPercent::MIN)
+                    .accessibility_label("Decrease roadbook font size")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = this.config.roadbook_font_percent.smaller();
+                        this.set_roadbook_font_percent(next, cx);
+                    })),
+                "Smaller roadbook font",
+            ))
+            .child(font_menu)
+            .child(with_tooltip(
+                button("roadbook-font-larger", "+", ButtonVariant::Outline, cx)
+                    .h(rems(1.65))
+                    .w(rems(1.65))
+                    .p_0()
+                    .text_size(rems(0.75))
+                    .disabled(font_pct == RoadbookFontPercent::MAX)
+                    .accessibility_label("Increase roadbook font size")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = this.config.roadbook_font_percent.larger();
+                        this.set_roadbook_font_percent(next, cx);
+                    })),
+                "Larger roadbook font (easier to read while cycling)",
+            ));
+
+        let status_label = if self.places_loading {
+            div()
+                .text_size(rems(0.6875))
+                .text_color(t.accent)
+                .child("Loading towns & villages along route…")
+        } else if let Some(warn) = self.places_warning.clone() {
+            div()
+                .max_w(rems(22.))
+                .truncate()
+                .text_size(rems(0.6875))
+                .text_color(t.warning)
+                .child(warn)
+        } else {
+            div()
+                .text_size(rems(0.6875))
+                .text_color(t.secondary)
+                .child(format!(
+                    "{} stages · {} places indexed",
+                    roadbook.legs.len(),
+                    self.places.len()
+                ))
+        };
+
+        let print_btn = with_tooltip(
+            button("roadbook-print", "", ButtonVariant::Accent, cx)
+                .accessibility_label("Print roadbook")
+                .h(rems(1.7))
+                .px(rems(0.6))
+                .text_size(rems(0.6875))
+                .child(icon(IconName::Printer).size(rems(0.85)))
+                .child("Print")
+                .on_click(cx.listener(|this, _, _, cx| this.print_roadbook(cx))),
+            format!("Open printable roadbook ({})", shortcuts::PRINT_ROADBOOK),
+        );
+
+        let pdf_btn = with_tooltip(
+            button("roadbook-pdf", "", ButtonVariant::Outline, cx)
+                .accessibility_label("Save PDF")
+                .h(rems(1.7))
+                .px(rems(0.55))
+                .text_size(rems(0.6875))
+                .child(icon(IconName::Download).size(rems(0.8)))
+                .child("PDF")
+                .on_click(cx.listener(|this, _, _, cx| this.save_roadbook_pdf(cx))),
+            "Save printable A4 PDF",
+        );
+
+        let html_btn = with_tooltip(
+            button("roadbook-html", "", ButtonVariant::Outline, cx)
+                .accessibility_label("Save HTML")
+                .h(rems(1.7))
+                .px(rems(0.55))
+                .text_size(rems(0.6875))
+                .child(icon(IconName::FileText).size(rems(0.8)))
+                .child("HTML")
+                .on_click(cx.listener(|this, _, _, cx| this.save_roadbook_html(cx))),
+            "Save standalone printable HTML",
+        );
+
+        let copy_btn = with_tooltip(
+            button("roadbook-copy", "", ButtonVariant::Secondary, cx)
+                .accessibility_label("Copy roadbook")
+                .h(rems(1.7))
+                .px(rems(0.5))
+                .text_size(rems(0.6875))
+                .child(icon(IconName::Copy).size(rems(0.8)))
+                .child("Copy")
+                .on_click(cx.listener(|this, _, _, cx| this.copy_roadbook_to_clipboard(cx))),
+            format!("Copy roadbook Markdown ({})", shortcuts::COPY_LIST),
+        );
+
+        div()
+            .flex()
+            .flex_wrap()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap(rems(0.5))
+            .px(rems(0.75))
+            .py(rems(0.4))
+            .border_b_1()
+            .border_color(t.divider())
+            .bg(t.surface.opacity(0.45))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(rems(0.4))
+                    .min_w_0()
+                    .child(step_menu)
+                    .child(camps_toggle)
+                    .children(filter_scope)
+                    .child(div().w(px(1.)).h(rems(1.1)).mx(rems(0.1)).bg(t.divider()))
+                    .child(font_controls)
+                    .child(div().w(px(1.)).h(rems(1.1)).mx(rems(0.1)).bg(t.divider()))
+                    .child(status_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(rems(0.35))
+                    .child(copy_btn)
+                    .child(html_btn)
+                    .child(pdf_btn)
+                    .child(print_btn),
+            )
+    }
+
+    fn roadbook_workspace(
+        &self,
+        roadbook: &Roadbook,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = cx.theme().clone();
+        let paper_bg = rgb(0xffffff);
+        let ink = rgb(0x18181b);
+        let strong_ink = rgb(0x09090b);
+        let muted = rgb(0x52525b);
+        let subtle = rgb(0x71717a);
+        let accent = rgb(0x1d4ed8);
+        let pill_bg = rgb(0xeff6ff);
+        let pill_border = rgb(0xbfdbfe);
+        let pill_text = rgb(0x1e40af);
+        let paper_border = rgb(0xd4d4d8);
+        let row_divider = rgb(0xe4e4e7);
+        let camp_bg = rgb(0xf4faf6);
+        let camp_green = rgb(0x15803d);
+        let star_amber = rgb(0xb45309);
+        let badge_bg = rgb(0xe0f2fe);
+        let badge_text = rgb(0x0369a1);
+
+        let view = cx.entity();
+        let step_label = roadbook::format_step_label(roadbook.step_km);
+        let s = roadbook.font_scale();
+        let hs = s.min(1.45);
+
+        let loading_hint = self.places_loading.then(|| {
+            div()
+                .mt(rems(0.5))
+                .px(rems(0.65))
+                .py(rems(0.35))
+                .rounded(px(4.))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .text_size(rems(0.7))
+                .text_color(pill_text)
+                .child("Fetching communes and places along your GPX route…")
+        });
+
+        let stage_rows: Vec<_> = roadbook
+            .legs
+            .iter()
+            .map(|leg| {
+                let camp_cards: Vec<_> = leg
+                    .campsites
+                    .iter()
+                    .enumerate()
+                    .map(|(c_idx, m)| {
+                        let c = &m.campsite;
+                        let stars = c
+                            .stars
+                            .map(|n| "★".repeat(usize::from(n)))
+                            .unwrap_or_default();
+                        let pos_label = format!(
+                            "km {:.1} · +{:.1} km {}",
+                            m.route_km,
+                            m.detour_km,
+                            m.side.short()
+                        );
+                        let opening = c.opening_summary();
+                        let address = c.full_address();
+                        let phone_opt = c.phone.clone();
+                        let camp_id_for_jump = c.id.clone();
+                        let view_jump = view.clone();
+                        let view_copy = view.clone();
+
+                        let phone_el = match phone_opt {
+                            Some(phone) => {
+                                let phone_for_copy = phone.clone();
+                                div()
+                                    .id(("rb-phone", (leg.index as u64) * 1000 + c_idx as u64))
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.25 * s))
+                                    .cursor_pointer()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(camp_green)
+                                    .hover(|st| st.opacity(0.75))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let num = phone_for_copy.clone();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            num.clone(),
+                                        ));
+                                        view_copy.update(cx, |app, cx| {
+                                            app.say(format!("Copied {num}"), cx);
+                                        });
+                                    })
+                                    .child(icon(IconName::Phone).size(rems(0.72 * s)))
+                                    .child(phone)
+                                    .into_any_element()
+                            }
+                            None => div()
+                                .text_color(subtle)
+                                .child("No phone")
+                                .into_any_element(),
+                        };
+
+                        div()
+                            .id(("rb-camp", (leg.index as u64) * 1000 + c_idx as u64))
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.2 * s))
+                            .px(rems(0.65 * hs))
+                            .py(rems(0.4 * s))
+                            .bg(camp_bg)
+                            .border_l_2()
+                            .border_color(camp_green)
+                            .rounded_r(px(4.))
+                            .cursor_pointer()
+                            .hover(|st| st.bg(rgb(0xe8f5ec)))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let id = camp_id_for_jump.clone();
+                                view_jump.update(cx, |app, cx| {
+                                    app.active_tab = ActiveTab::Campsites;
+                                    app.select_by_id(id, true, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(rems(0.4 * s))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(rems(0.35 * s))
+                                            .min_w_0()
+                                            .child(
+                                                icon(IconName::Tent)
+                                                    .size(rems(0.82 * s))
+                                                    .text_color(camp_green),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_size(rems(0.78 * s))
+                                                    .text_color(strong_ink)
+                                                    .child(c.name.clone()),
+                                            )
+                                            .when(!stars.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(rems(0.6875 * s))
+                                                        .text_color(star_amber)
+                                                        .child(stars),
+                                                )
+                                            })
+                                            .when(c.municipal, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px(rems(0.3 * s))
+                                                        .py(px(1.))
+                                                        .rounded(px(3.))
+                                                        .bg(badge_bg)
+                                                        .text_size(rems(0.625 * s))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(badge_text)
+                                                        .child("Municipal"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(rems(0.6875 * s))
+                                            .text_color(muted)
+                                            .child(pos_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_x(rems(0.7 * s))
+                                    .gap_y(rems(0.15 * s))
+                                    .text_size(rems(0.7 * s))
+                                    .text_color(muted)
+                                    .child(phone_el)
+                                    .when_some(opening, |row, open| {
+                                        row.child(format!("Open: {open}"))
+                                    })
+                                    .when_some(address, |row, addr| row.child(addr)),
+                            )
+                    })
+                    .collect();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .py(rems(0.55 * s))
+                    .border_b_1()
+                    .border_color(row_divider)
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .gap(rems(0.55 * hs))
+                            .child(
+                                div()
+                                    .min_w(rems(1.45 * s))
+                                    .flex_shrink_0()
+                                    .text_size(rems(0.7 * s))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(subtle)
+                                    .child(format!("{:02}", leg.index)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(rems(0.45 * s))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(rems(0.84 * s))
+                                            .text_color(ink)
+                                            .child(leg.from.name.clone()),
+                                    )
+                                    .child(
+                                        icon(IconName::ArrowRight)
+                                            .size(rems(0.82 * s))
+                                            .text_color(accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(rems(0.84 * s))
+                                            .text_color(ink)
+                                            .child(leg.to.name.clone()),
+                                    )
+                                    .child(
+                                        icon(IconName::ArrowRight)
+                                            .size(rems(0.82 * s))
+                                            .text_color(accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(rems(0.45 * s))
+                                            .py(px(1.5 * s))
+                                            .rounded(px(4.))
+                                            .bg(pill_bg)
+                                            .border_1()
+                                            .border_color(pill_border)
+                                            .text_size(rems(0.74 * s))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pill_text)
+                                            .child(format!("{:.1} km", leg.distance_km)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(rems(0.6875 * s))
+                                    .text_color(subtle)
+                                    .child(format!("km {:.1}", leg.cumulative_km)),
+                            ),
+                    )
+                    .when(!camp_cards.is_empty(), |stage| {
+                        stage.child(
+                            div()
+                                .ml(rems(1.9 * hs))
+                                .mt(rems(0.4 * s))
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.32 * s))
+                                .children(camp_cards),
+                        )
+                    })
+            })
+            .collect();
+
+        let sheet = div()
+            .w_full()
+            .max_w(rems(50.))
+            .mx_auto()
+            .bg(paper_bg)
+            .text_color(ink)
+            .border_1()
+            .border_color(paper_border)
+            .rounded(px(4.))
+            .px(rems(2.1))
+            .py(rems(1.85))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .pb(rems(0.75 * hs))
+                    .mb(rems(0.4 * hs))
+                    .border_b_2()
+                    .border_color(accent)
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.25 * hs))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(rems(0.65 * hs))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(accent)
+                            .child("ROADBOOK")
+                            .child(format!(
+                                "STEP ~{} · CORRIDOR ±{:.1} KM",
+                                step_label.to_uppercase(),
+                                roadbook.corridor_km
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(1.2 * hs))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(strong_ink)
+                            .child(roadbook.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(0.72 * hs))
+                            .text_color(muted)
+                            .child(format!(
+                                "{:.1} km total · {} stages · {} campsites ({} with phone)",
+                                roadbook.total_km,
+                                roadbook.legs.len(),
+                                roadbook.total_campsites,
+                                roadbook.campsites_with_phone
+                            )),
+                    )
+                    .children(loading_hint),
+            )
+            .child(div().flex().flex_col().children(stage_rows))
+            .child(
+                div()
+                    .mt(rems(1.))
+                    .pt(rems(0.55))
+                    .border_t_1()
+                    .border_color(paper_border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(rems(0.65))
+                    .text_color(subtle)
+                    .child(format!(
+                        "Total: {:.1} km · {} stages · {} campsites",
+                        roadbook.total_km,
+                        roadbook.legs.len(),
+                        roadbook.total_campsites
+                    ))
+                    .child("Vélo Camping · OpenStreetMap & DATAtourisme"),
+            );
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(t.inset.opacity(0.65))
+            .child(
+                div()
+                    .id("roadbook-preview-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.roadbook_scroll)
+                    .px(rems(1.5))
+                    .py(rems(1.25))
+                    .child(sheet),
+            )
+            .child(ui::scrollbar(
+                "roadbook-scrollbar",
+                &self.roadbook_scroll,
+                window,
+                cx,
+            ))
+    }
+
+    fn roadbook_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme().clone();
+        let corners = cx.corners();
+
+        div()
+            .flex_1()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(rems(2.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(rems(1.))
+                    .max_w(rems(32.))
+                    .p(rems(2.))
+                    .rounded(corners.md)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface.opacity(0.6))
+                    .child(icon(IconName::BookOpen).size(rems(2.5)).text_color(t.accent))
+                    .child(
+                        div()
+                            .text_size(rems(1.1))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.bright)
+                            .child("Open a GPX itinerary to build a roadbook"),
+                    )
+                    .child(
+                        div()
+                            .text_center()
+                            .text_color(t.secondary)
+                            .child("Generates a printable A4 stage-by-stage roadbook every 7 km snapped to the nearest town or village, with corridor campsites interleaved."),
+                    )
+                    .child(
+                        button(
+                            "roadbook-empty-open-gpx",
+                            "Open GPX file…",
+                            ButtonVariant::Accent,
+                            cx,
+                        )
+                        .px(rems(1.25))
+                        .py(rems(0.5))
+                        .child(icon(IconName::Folder).size(rems(0.95)))
+                        .on_click(cx.listener(|this, _, _, cx| this.prompt_open_gpx(cx))),
+                    ),
+            )
+    }
+
     fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
         let corners = cx.corners();
@@ -2090,10 +3133,22 @@ impl Render for CampingApp {
         let (visible_indices, closed_count, unknown_count) = self.filtered_snapshot(cx);
         let visible = Rc::new(visible_indices);
         let top = self.top_bar(visible.len(), window, cx);
-        let filters = self
-            .track
-            .is_some()
-            .then(|| self.filter_bar(closed_count, unknown_count, window, cx));
+        let roadbook = (self.active_tab == ActiveTab::Roadbook)
+            .then(|| self.current_roadbook(cx))
+            .flatten();
+        let sub_bar = if self.track.is_some() {
+            match self.active_tab {
+                ActiveTab::Campsites => Some(
+                    self.filter_bar(closed_count, unknown_count, window, cx)
+                        .into_any_element(),
+                ),
+                ActiveTab::Roadbook => roadbook
+                    .as_ref()
+                    .map(|rb| self.roadbook_bar(rb, visible.len(), cx).into_any_element()),
+            }
+        } else {
+            None
+        };
         let footer = self.footer(&visible, cx);
 
         let problem_banner = self.problem.clone().map(|msg| {
@@ -2131,27 +3186,33 @@ impl Render for CampingApp {
                 )
         });
 
-        let workspace = if self.track.is_some() {
-            let left = self.left_pane(visible.clone(), window, cx);
-            let detail = self.detail_panel(&visible, cx);
-            let right = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .bg(desktop::content_background(cx))
-                .child(div().flex_1().min_h_0().child(self.map.clone()))
-                .child(detail);
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .child(left)
-                .child(right)
-                .into_any_element()
-        } else {
-            self.empty_state(cx).into_any_element()
+        let workspace = match (self.active_tab, self.track.is_some()) {
+            (ActiveTab::Campsites, true) => {
+                let left = self.left_pane(visible.clone(), window, cx);
+                let detail = self.detail_panel(&visible, cx);
+                let right = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(desktop::content_background(cx))
+                    .child(div().flex_1().min_h_0().child(self.map.clone()))
+                    .child(detail);
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(left)
+                    .child(right)
+                    .into_any_element()
+            }
+            (ActiveTab::Campsites, false) => self.empty_state(cx).into_any_element(),
+            (ActiveTab::Roadbook, true) => match roadbook.as_ref() {
+                Some(rb) => self.roadbook_workspace(rb, window, cx).into_any_element(),
+                None => self.roadbook_empty_state(cx).into_any_element(),
+            },
+            (ActiveTab::Roadbook, false) => self.roadbook_empty_state(cx).into_any_element(),
         };
 
         let root = div()
@@ -2172,7 +3233,17 @@ impl Render for CampingApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenGpx, _, cx| this.prompt_open_gpx(cx)))
+            .on_action(cx.listener(|this, _: &ShowCampsitesTab, _, cx| {
+                this.set_active_tab(ActiveTab::Campsites, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowRoadbookTab, _, cx| {
+                this.set_active_tab(ActiveTab::Roadbook, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrintRoadbook, _, cx| {
+                this.print_roadbook(cx);
+            }))
             .on_action(cx.listener(|this, _: &FindCampsite, window, cx| {
+                this.active_tab = ActiveTab::Campsites;
                 this.search_open = true;
                 let handle = this.search_input.read(cx).focus_handle(cx);
                 handle.focus(window, cx);
@@ -2186,13 +3257,20 @@ impl Render for CampingApp {
             }))
             .on_action(cx.listener(|this, _: &RefreshData, _, cx| {
                 this.run_corridor_query(true, cx);
+                if this.active_tab == ActiveTab::Roadbook {
+                    this.ensure_places_loaded(true, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportDefault, _, cx| {
                 let fmt = this.config.export_format;
                 this.export_with_format(fmt, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyList, _, cx| {
-                this.copy_list_to_clipboard(cx);
+                if this.active_tab == ActiveTab::Roadbook {
+                    this.copy_roadbook_to_clipboard(cx);
+                } else {
+                    this.copy_list_to_clipboard(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CopyPhone, _, cx| {
                 this.copy_selected_phone(cx);
@@ -2231,7 +3309,7 @@ impl Render for CampingApp {
             }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .child(top)
-            .children(filters)
+            .children(sub_bar)
             .children(problem_banner)
             .child(workspace)
             .child(footer)
@@ -2547,6 +3625,200 @@ mod tests {
             popup_w_pt >= 220 && (140..=195).contains(&popup_h_pt),
             "export popover menu must size to fit single-line labels cleanly (w={popup_w_pt}pt, h={popup_h_pt}pt)"
         );
+
+        // Switch to the Roadbook tab and verify the printable A4 preview renders cleanly.
+        window
+            .update(&mut cx, |app, _, cx| {
+                app.open_menu = None;
+                app.set_places_for_test(
+                    vec![
+                        NamedPlace {
+                            name: "Blois".into(),
+                            kind: roadbook::PlaceKind::City,
+                            lat: 47.5861,
+                            lon: 1.3359,
+                        },
+                        NamedPlace {
+                            name: "Chouzy-sur-Cisse".into(),
+                            kind: roadbook::PlaceKind::Village,
+                            lat: 47.5260,
+                            lon: 1.2470,
+                        },
+                        NamedPlace {
+                            name: "Chaumont-sur-Loire".into(),
+                            kind: roadbook::PlaceKind::Village,
+                            lat: 47.4800,
+                            lon: 1.1850,
+                        },
+                        NamedPlace {
+                            name: "Mosnes".into(),
+                            kind: roadbook::PlaceKind::Village,
+                            lat: 47.4561,
+                            lon: 1.1190,
+                        },
+                        NamedPlace {
+                            name: "Amboise".into(),
+                            kind: roadbook::PlaceKind::Town,
+                            lat: 47.4126,
+                            lon: 0.9827,
+                        },
+                        NamedPlace {
+                            name: "Montlouis-sur-Loire".into(),
+                            kind: roadbook::PlaceKind::Town,
+                            lat: 47.4050,
+                            lon: 0.8400,
+                        },
+                        NamedPlace {
+                            name: "Tours".into(),
+                            kind: roadbook::PlaceKind::City,
+                            lat: 47.3941,
+                            lon: 0.6848,
+                        },
+                    ],
+                    cx,
+                );
+                app.active_tab = ActiveTab::Roadbook;
+                cx.notify();
+            })
+            .unwrap();
+        let rb_img = cx.capture_screenshot(any_window).unwrap();
+        if let Some(dir) = &out {
+            rb_img.save(dir.join("03-roadbook-preview.png")).unwrap();
+            let rb = window
+                .update(&mut cx, |app, _, cx| app.current_roadbook(cx).unwrap())
+                .unwrap();
+            fs::write(dir.join("03-roadbook.pdf"), roadbook::to_pdf(&rb)).unwrap();
+            fs::write(
+                dir.join("03-roadbook.html"),
+                roadbook::to_printable_html(&rb, false),
+            )
+            .unwrap();
+
+            window
+                .update(&mut cx, |app, _, cx| {
+                    app.set_roadbook_font_percent(RoadbookFontPercent::nearest(160), cx);
+                })
+                .unwrap();
+            let bike_img = cx.capture_screenshot(any_window).unwrap();
+            bike_img.save(dir.join("04-roadbook-bike-160.png")).unwrap();
+            let rb_bike = window
+                .update(&mut cx, |app, _, cx| app.current_roadbook(cx).unwrap())
+                .unwrap();
+            fs::write(
+                dir.join("04-roadbook-bike-160.pdf"),
+                roadbook::to_pdf(&rb_bike),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("04-roadbook-bike-160.html"),
+                roadbook::to_printable_html(&rb_bike, false),
+            )
+            .unwrap();
+        }
+        let (mut white_paper, mut green_accent, mut blue_accent) = (0usize, 0, 0);
+        for y in sy(100)..sy(720) {
+            for x in sx(200)..sx(980) {
+                let [r, g, b, _] = rb_img.get_pixel(x, y).0;
+                if r >= 250 && g >= 250 && b >= 250 {
+                    white_paper += 1;
+                } else if g > 110 && g > r.saturating_add(35) && g > b.saturating_add(20) {
+                    green_accent += 1;
+                } else if b > 160 && b > r.saturating_add(60) {
+                    blue_accent += 1;
+                }
+            }
+        }
+        assert!(
+            white_paper >= 150_000 * area_scale
+                && green_accent >= 400 * area_scale
+                && blue_accent >= 800 * area_scale,
+            "roadbook preview must render white printable sheet with blue stage accents and green campsite callouts (white={white_paper}, green={green_accent}, blue={blue_accent}, scale={area_scale})"
+        );
+    }
+
+    #[gpui::test]
+    fn roadbook_tab_builds_stages_respects_filters_copies_and_prints(cx: &mut TestAppContext) {
+        let (app, cx) = test_window(cx);
+        let gpx = r#"<gpx version="1.1"><trk><name>Loire Sample</name><trkseg>
+            <trkpt lat="47.5861" lon="1.3359"/>
+            <trkpt lat="47.5179" lon="1.2481"/>
+            <trkpt lat="47.4126" lon="0.9827"/>
+        </trkseg></trk></gpx>"#;
+        let track = parse_gpx(gpx, "loire").unwrap();
+
+        let candidates = vec![
+            Campsite {
+                phone: Some("+33 2 54 20 46 96".into()),
+                city: Some("Chaumont-sur-Loire".into()),
+                stars: Some(3),
+                ..Campsite::fixture("c1", "Camping des Cèdres", 47.5179, 1.2481)
+            },
+            Campsite {
+                city: Some("Amboise".into()),
+                ..Campsite::fixture("c2", "Camping Sans Téléphone", 47.4126, 0.9827)
+            },
+        ];
+
+        let places = vec![
+            NamedPlace {
+                name: "Blois".into(),
+                kind: roadbook::PlaceKind::City,
+                lat: 47.5861,
+                lon: 1.3359,
+            },
+            NamedPlace {
+                name: "Chaumont-sur-Loire".into(),
+                kind: roadbook::PlaceKind::Village,
+                lat: 47.5179,
+                lon: 1.2481,
+            },
+            NamedPlace {
+                name: "Mosnes".into(),
+                kind: roadbook::PlaceKind::Village,
+                lat: 47.4650,
+                lon: 1.1150,
+            },
+            NamedPlace {
+                name: "Amboise".into(),
+                kind: roadbook::PlaceKind::Town,
+                lat: 47.4126,
+                lon: 0.9827,
+            },
+        ];
+
+        let print_path = app.update(cx, |app, cx| {
+            app.load_track_for_test(track, candidates, cx);
+            app.set_places_for_test(places, cx);
+            app.active_tab = ActiveTab::Roadbook;
+            assert_eq!(app.roadbook_step_km, 7.0);
+
+            let rb = app.current_roadbook(cx).unwrap();
+            assert_eq!(rb.legs.first().unwrap().from.name, "Blois");
+            assert_eq!(rb.legs.last().unwrap().to.name, "Amboise");
+            assert_eq!(rb.total_campsites, 2);
+
+            app.only_with_phone = true;
+            assert_eq!(app.current_roadbook(cx).unwrap().total_campsites, 1);
+            app.roadbook_use_filters = false;
+            assert_eq!(app.current_roadbook(cx).unwrap().total_campsites, 2);
+
+            app.set_roadbook_font_percent(RoadbookFontPercent::nearest(160), cx);
+            assert_eq!(app.current_roadbook(cx).unwrap().font_percent, 160);
+
+            app.copy_roadbook_to_clipboard(cx);
+            app.print_roadbook(cx);
+            app.config.roadbook_cache_dir().join("roadbook-print.html")
+        });
+
+        let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap();
+        assert!(copied.contains("Blois →"));
+        assert!(copied.contains("Camping des Cèdres"));
+
+        let printed_html = fs::read_to_string(&print_path).expect("printable HTML written");
+        assert!(printed_html.contains("window.print()"));
+        assert!(printed_html.contains("--s: 1.60"));
+        assert!(printed_html.contains("Blois"));
+        assert!(printed_html.contains("Camping des Cèdres"));
     }
 
     #[gpui::test]

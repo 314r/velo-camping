@@ -55,6 +55,128 @@ pub(crate) fn fill_missing_french_addresses_from_endpoints(
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReversePlace {
+    pub id: usize,
+    pub name: String,
+    pub is_locality: bool,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+pub(crate) fn reverse_geocode_places_from_endpoints(
+    endpoints: &[&str],
+    points: &[(f64, f64)],
+) -> Vec<ReversePlace> {
+    let french_indices: Vec<usize> = points
+        .iter()
+        .enumerate()
+        .filter(|(_, (lat, lon))| is_in_france(*lat, *lon))
+        .map(|(i, _)| i)
+        .collect();
+    if french_indices.is_empty() {
+        return Vec::new();
+    }
+
+    let mut csv = String::from("id,lon,lat\n");
+    for &idx in &french_indices {
+        let (lat, lon) = points[idx];
+        use std::fmt::Write;
+        let _ = writeln!(csv, "{idx},{lon:.6},{lat:.6}");
+    }
+
+    let Some(response_csv) = post_batch_reverse_csv(endpoints, &csv) else {
+        return Vec::new();
+    };
+
+    parse_reverse_places_csv(&response_csv, points)
+}
+
+fn parse_reverse_places_csv(csv: &str, fallback_points: &[(f64, f64)]) -> Vec<ReversePlace> {
+    let mut lines = csv.lines();
+    let Some(header_line) = lines.next() else {
+        return Vec::new();
+    };
+    let headers = split_csv_line(header_line);
+    let col = |name: &str| headers.iter().position(|h| h.trim() == name);
+
+    let Some(idx_id) = col("id") else {
+        return Vec::new();
+    };
+    let idx_status = col("result_status");
+    let idx_dist = col("result_distance");
+    let idx_type = col("result_type");
+    let idx_name = col("result_name");
+    let idx_city = col("result_city");
+    let idx_lat = col("result_latitude");
+    let idx_lon = col("result_longitude");
+
+    let mut out = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = split_csv_line(line);
+        let get = |idx: Option<usize>| {
+            idx.and_then(|i| cols.get(i))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+
+        if let Some(status) = get(idx_status)
+            && status != "ok"
+        {
+            continue;
+        }
+        if let Some(dist_str) = get(idx_dist)
+            && let Ok(dist) = dist_str.parse::<f64>()
+            && dist > 3500.0
+        {
+            continue;
+        }
+        let Some(id) = cols
+            .get(idx_id)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let Some(&(fallback_lat, fallback_lon)) = fallback_points.get(id) else {
+            continue;
+        };
+
+        let result_type = get(idx_type);
+        let city = get(idx_city);
+        let locality = (result_type.as_deref() == Some("locality"))
+            .then(|| get(idx_name))
+            .flatten();
+
+        let (name, is_locality) = match (city, locality) {
+            (Some(city), _) => (city, false),
+            (None, Some(loc)) => (loc, true),
+            (None, None) => continue,
+        };
+
+        let lat = get(idx_lat)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(fallback_lat);
+        let lon = get(idx_lon)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(fallback_lon);
+
+        out.push(ReversePlace {
+            id,
+            name,
+            is_locality,
+            lat,
+            lon,
+        });
+    }
+    out
+}
+
 fn is_in_france(lat: f64, lon: f64) -> bool {
     (41.2..=51.2).contains(&lat) && (-5.3..=9.7).contains(&lon)
 }
